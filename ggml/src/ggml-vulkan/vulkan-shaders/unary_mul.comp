@@ -1,0 +1,41 @@
+#version 450
+
+// Fused UNARY(sigmoid/silu) -> MUL: d[i] = unary(a[broadcast_idx(i)]) * b[i]
+//   data_a       unary input, broadcast-compatible with d
+//                (each dim is 1 or equal to d's dim)      (float)
+//   data_b [ne]  other mul operand (same shape as d)      (float)
+//   data_d [ne]  output                                  (float)
+// All tensors must be contiguous f32 (enforced by
+// ggml_vk_can_fuse_unary_mul).
+layout (binding = 0) readonly  buffer A {float data_a[];};
+layout (binding = 1) readonly  buffer B {float data_b[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint ne0; uint ne1; uint ne2;
+    uint nea0; uint nea1; uint nea2; uint nea3;
+    uint mode; // 0 = sigmoid, 1 = silu
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.ne) return;
+
+    const uint i0 = i % p.ne0;
+    uint t = i / p.ne0;
+    const uint i1 = t % p.ne1; t /= p.ne1;
+    const uint i2 = t % p.ne2;
+    const uint i3 = t / p.ne2;
+
+    const uint ai = (i0 % p.nea0) +
+                    (i1 % p.nea1) * p.nea0 +
+                    (i2 % p.nea2) * (p.nea0 * p.nea1) +
+                    (i3 % p.nea3) * (p.nea0 * p.nea1 * p.nea2);
+
+    const float x = data_a[ai];
+    const float s = 1.0f / (1.0f + exp(-x));
+    data_d[i] = data_b[i] * (p.mode == 1 ? x * s : s);
+}

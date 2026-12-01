@@ -1,0 +1,34 @@
+#version 450
+
+// MOE_AGG (0o): d[i, t] = sum_e a[i, e, t] * b[e, t]
+//   data_a [ne0, E, T]  expert outputs, contiguous f32
+//   data_b [E, T] or [1, E, T] routing weights, f32
+//   data_d [ne0, T]     output, contiguous f32
+layout (binding = 0) readonly  buffer A {float data_a[];};
+layout (binding = 1) readonly  buffer B {float data_b[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint ne0;  // n_embd
+    uint ne;   // E (experts)
+    uint nt;   // T (tokens)
+    uint wse;  // weight element stride per e, in floats
+    uint wst;  // weight element stride per t, in floats
+} p;
+
+void main() {
+    const uint gi = gl_GlobalInvocationID.x;
+    if (gi >= p.ne0 * p.nt) return;
+
+    const uint i = gi % p.ne0;
+    const uint t = gi / p.ne0;
+
+    float acc = 0.0;
+    for (uint e = 0; e < p.ne; ++e) {
+        acc += data_a[e*p.ne0 + t*p.ne0*p.ne + i] * data_b[e*p.wse + t*p.wst];
+    }
+
+    data_d[t*p.ne0 + i] = acc;
+}

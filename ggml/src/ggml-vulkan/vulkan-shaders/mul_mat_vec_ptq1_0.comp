@@ -1,0 +1,115 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// 0o: dedicated PTQ1_0 mat-vec. The generic mul_mat_vec path decodes every trit
+// separately (byte select, 8-bit load, multiply by 3^n, int->float), which is
+// ~10x slower than needed. Here each invocation walks whole 128-weight blocks:
+// - the 28-byte block is read as seven 32-bit words (qs[24], qh[2], d);
+// - two bytes are widened into the low bytes of 16-bit lanes so one multiply by
+//   3 steps two trit streams at once (3*255 < 2^16, no carry between lanes);
+//   after the multiply the digit {0,1,2} sits in bits [8,9] of each lane;
+// - digits become float(d - 1) through the 2^23 exponent trick (OR + FADD)
+//   instead of an int->float conversion, and are dotted with vec4 loads of B.
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A_PTQ1_U32 {uint32_t data_a_ptq1_u32[];};
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// float(d - 1) for the digit in bits [bit, bit+1]; 0x4B000000 is 2^23
+float ptq1_w(const uint w, const int bit) {
+    return uintBitsToFloat(0x4B000000u | bitfieldExtract(w, bit, 2)) - 8388609.0;
+}
+
+vec4 ptq1_w4(const uint w_lo, const uint w_hi) {
+    return vec4(ptq1_w(w_lo, 8), ptq1_w(w_lo, 24), ptq1_w(w_hi, 8), ptq1_w(w_hi, 24));
+}
+
+void calc_block(const uint a_offset, const uint b_offset, const uint kb, const uint num_blocks_per_row,
+                const uint first_row, const uint num_rows) {
+    const uint y_idx = kb * QUANT_K;
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint base = (a_offset + (first_row + n) * num_blocks_per_row + kb) * 7u;
+
+        FLOAT_TYPE acc[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            acc[j] = FLOAT_TYPE(0);
+        }
+
+        // qs: bytes 0..15 hold elements t*16 + i, bytes 16..23 hold 80 + t*8 + (i - 16)
+        [[unroll]] for (uint g = 0; g < 6; ++g) {
+            const uint packed = data_a_ptq1_u32[base + g];
+            uint v_lo = (packed & 0xFFu) | ((packed & 0xFF00u) << 8);         // [b0,0,b1,0]
+            uint v_hi = ((packed >> 16) & 0xFFu) | ((packed >> 8) & 0xFF0000u); // [b2,0,b3,0]
+            [[unroll]] for (uint t = 0; t < 5; ++t) {
+                const uint w_lo = v_lo * 3u;
+                const uint w_hi = v_hi * 3u;
+                v_lo = w_lo & 0x00FF00FFu;
+                v_hi = w_hi & 0x00FF00FFu;
+                const uint e = g < 4 ? t * 16u + 4u * g : 80u + t * 8u + 4u * (g - 4u);
+                const vec4 w = ptq1_w4(w_lo, w_hi);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    acc[j] += dot(w, vec4(data_b_v4[(j * p.batch_stride_b + b_offset + y_idx + e) / 4]));
+                }
+            }
+        }
+
+        // qh[0], qh[1] (elements 120 + t*2 + h) and d share the last word
+        const uint tail = data_a_ptq1_u32[base + 6u];
+        uint v = (tail & 0xFFu) | ((tail & 0xFF00u) << 8);
+        [[unroll]] for (uint t = 0; t < 4; t += 2) {
+            const uint w0 = v * 3u;
+            v = w0 & 0x00FF00FFu;
+            const uint w1 = v * 3u;
+            v = w1 & 0x00FF00FFu;
+            const vec4 w = ptq1_w4(w0, w1); // [qh0 trit t, qh1 trit t, qh0 trit t+1, qh1 trit t+1]
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                acc[j] += dot(w, vec4(data_b_v4[(j * p.batch_stride_b + b_offset + y_idx + 120u + 2u * t) / 4]));
+            }
+        }
+
+        const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(tail >> 16).x);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = fma(d, acc[j], temp[j][n]);
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint kb = tid; kb < num_blocks_per_row; kb += gl_WorkGroupSize.x) {
+        calc_block(a_offset, b_offset, kb, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

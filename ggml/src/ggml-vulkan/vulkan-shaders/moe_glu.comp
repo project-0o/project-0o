@@ -1,0 +1,142 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// MoE gate+up+swiglu kernel for batch-1 decode (GGML_VK_MOE_MEGA).
+// One thread per (expert slot, row): h[slot][r] = swiglu(gate_e[r] @ x, up_e[r] @ x)
+// written directly into the GLU node's tensor, which the downstream
+// MUL_MAT_ID(down) consumes unchanged. Replaces 2 x MUL_MAT_ID + GLU launches.
+// x is read from global memory (L2-hot, 8 KB shared by all threads).
+
+struct block_q2_K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    f16vec2 dm;
+};
+
+struct block_q3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    float16_t d;
+};
+
+#if defined(MOE_GATE_Q2_K)
+#define gblock_t block_q2_K
+#else
+#define gblock_t block_q3_K
+#endif
+
+layout (binding = 0) readonly  buffer X    { float    data_x[]; };
+layout (binding = 1) readonly  buffer IDS  { int      data_ids[]; };
+layout (binding = 2) readonly  buffer GATE { gblock_t data_gate[]; };
+layout (binding = 3) readonly  buffer UP   { gblock_t data_up[]; };
+layout (binding = 4) writeonly buffer DST  { float    data_dst[]; };
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint n_embd;        // hidden size (x length), <= 2048
+    uint n_inter;       // moe intermediate size (gate/up rows), <= 1024
+    uint n_expert_used; // number of selected experts
+} p;
+
+// q2_K row dot: rowblk = first block of the row, nblk = blocks per row.
+// Weight w of superblock: sub-block s = w/16; half = s/8; jj = (s%8)/2;
+// pair = s%2; qs byte = half*32 + pair*16 + l; shift = 2*jj; scale byte s.
+// Accumulates the sub-block x sums on the fly for the min term.
+#define DECLARE_DOT_Q2K(fname, buf) \
+float fname(const uint rowblk, const uint nblk, const uint xbase) { \
+    float sum = 0.0; \
+    for (uint ib = 0; ib < nblk; ++ib) { \
+        const uint bidx = rowblk + ib; \
+        const float d    = float(buf[bidx].dm.x); \
+        const float dmin = float(buf[bidx].dm.y); \
+        for (uint s = 0; s < 16; ++s) { \
+            const uint sc    = uint(buf[bidx].scales[s]); \
+            const uint half_ = s >> 3; \
+            const uint shift = 2u * ((s & 7u) >> 1); \
+            const uint qbase = half_ * 32u + (s & 1u) * 16u; \
+            float dotq = 0.0; \
+            float sxsum = 0.0; \
+            for (uint l = 0; l < 16; ++l) { \
+                const float xv = data_x[xbase + ib * 256u + s * 16u + l]; \
+                const uint  q  = (uint(buf[bidx].qs[qbase + l]) >> shift) & 3u; \
+                dotq  = fma(xv, float(q), dotq); \
+                sxsum += xv; \
+            } \
+            sum = fma(d * float(sc & 0xFu), dotq, sum); \
+            sum = fma(-dmin * float(sc >> 4), sxsum, sum); \
+        } \
+    } \
+    return sum; \
+}
+
+// q3_K row dot. Scales: 12 bytes -> 16 signed 6-bit scales via the CPU
+// shuffle. hmask bit for sub-block s: bit ((s/8)*4 + ((s%8)/2)).
+#define DECLARE_DOT_Q3K(fname, buf) \
+float fname(const uint rowblk, const uint nblk, const uint xbase) { \
+    float sum = 0.0; \
+    for (uint ib = 0; ib < nblk; ++ib) { \
+        const uint bidx = rowblk + ib; \
+        uint a0 = 0u; uint a1 = 0u; uint a2 = 0u; \
+        for (uint i = 0; i < 4; ++i) { \
+            a0 |= uint(buf[bidx].scales[i])     << (8u * i); \
+            a1 |= uint(buf[bidx].scales[4u + i]) << (8u * i); \
+            a2 |= uint(buf[bidx].scales[8u + i]) << (8u * i); \
+        } \
+        const uint tmp = a2; \
+        a2 = ((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4); \
+        const uint a3 = ((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4); \
+        a0 = (a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4); \
+        a1 = (a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4); \
+        const float d = float(buf[bidx].d); \
+        for (uint s = 0; s < 16; ++s) { \
+            const uint half_ = s >> 3; \
+            const uint jj    = (s & 7u) >> 1; \
+            const uint shift = 2u * jj; \
+            const uint qbase = half_ * 32u + (s & 1u) * 16u; \
+            const uint hmbit = half_ * 4u + jj; \
+            const uint aw    = s < 4u ? a0 : s < 8u ? a1 : s < 12u ? a2 : a3; \
+            const int  sc8   = int((aw >> (8u * (s & 3u))) & 0xFFu); \
+            const float dl   = d * float((sc8 >= 128 ? sc8 - 256 : sc8) - 32); \
+            float dotq = 0.0; \
+            for (uint l = 0; l < 16; ++l) { \
+                const float xv = data_x[xbase + ib * 256u + s * 16u + l]; \
+                const uint  q  = (uint(buf[bidx].qs[qbase + l]) >> shift) & 3u; \
+                const uint  hm = (uint(buf[bidx].hmask[(s & 1u) * 16u + l]) >> hmbit) & 1u; \
+                dotq = fma(xv, float(q) - (hm != 0u ? 0.0 : 4.0), dotq); \
+            } \
+            sum = fma(dl, dotq, sum); \
+        } \
+    } \
+    return sum; \
+}
+
+#if defined(MOE_GATE_Q2_K)
+DECLARE_DOT_Q2K(dot_gate_row, data_gate)
+DECLARE_DOT_Q2K(dot_up_row, data_up)
+#else
+DECLARE_DOT_Q3K(dot_gate_row, data_gate)
+DECLARE_DOT_Q3K(dot_up_row, data_up)
+#endif
+
+void main() {
+    const uint gid  = gl_GlobalInvocationID.x;
+    const uint slot = gid / p.n_inter;
+    const uint r    = gid - slot * p.n_inter;
+    if (slot >= p.n_expert_used) {
+        return;
+    }
+
+    const int  expert  = data_ids[slot];
+    const uint nblk    = p.n_embd / 256u;
+    const uint rowblk  = uint(expert) * (p.n_inter * nblk) + r * nblk;
+
+    const float g = dot_gate_row(rowblk, nblk, 0u);
+    const float u = dot_up_row(rowblk, nblk, 0u);
+    data_dst[slot * p.n_inter + r] = g / (1.0 + exp(-g)) * u;
+}

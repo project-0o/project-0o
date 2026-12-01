@@ -1,0 +1,40 @@
+#version 450
+
+// Fused ADD -> UNARY(SOFTPLUS): d[i] = softplus(a[i] + b[broadcast_idx(i)])
+//   data_a [ne]  elementwise operand (same shape as d)   (float)
+//   data_b       second add operand, broadcast-compatible
+//                (each dim is 1 or equal to d's dim)      (float)
+//   data_d [ne]  output                                  (float)
+// All tensors must be contiguous f32 (enforced by
+// ggml_vk_can_fuse_add_softplus).
+layout (binding = 0) readonly  buffer A {float data_a[];};
+layout (binding = 1) readonly  buffer B {float data_b[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint ne0; uint ne1; uint ne2;
+    uint neb0; uint neb1; uint neb2; uint neb3;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.ne) return;
+
+    const uint i0 = i % p.ne0;
+    uint t = i / p.ne0;
+    const uint i1 = t % p.ne1; t /= p.ne1;
+    const uint i2 = t % p.ne2;
+    const uint i3 = t / p.ne2;
+
+    const uint bi = (i0 % p.neb0) +
+                        (i1 % p.neb1) * p.neb0 +
+                        (i2 % p.neb2) * (p.neb0 * p.neb1) +
+                        (i3 % p.neb3) * (p.neb0 * p.neb1 * p.neb2);
+
+    const float x = data_a[i] + data_b[bi];
+    // same numerically-stable form as op_softplus in unary.comp
+    data_d[i] = (x > 20.0f) ? x : log(1.0f + exp(x));
+}

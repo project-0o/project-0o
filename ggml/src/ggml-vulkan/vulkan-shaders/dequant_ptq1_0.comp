@@ -1,0 +1,25 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_ptq1_0 data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x * 4u;
+    if (idx >= p.nel) {
+        return;
+    }
+
+    const uint ib = idx / QUANT_K_PTQ1_0;
+    const uint iqs = idx % QUANT_K_PTQ1_0;
+    const float d = float(data_a[ib].d);
+    const vec4 v = PTQ1_0_TRIT4(data_a[ib].qs, data_a[ib].qh, iqs) * d;
+
+    data_b[idx    ] = D_TYPE(v.x);
+    data_b[idx + 1] = D_TYPE(v.y);
+    data_b[idx + 2] = D_TYPE(v.z);
+    data_b[idx + 3] = D_TYPE(v.w);
+}
