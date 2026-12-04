@@ -194,6 +194,8 @@ The type choice was measured on the GPU builds; CPU builds were not measured. Wh
 | Type | Bits/weight | DGX Spark (CUDA) | Tesla P100 (CUDA) | Tesla P100 (Vulkan) |
 | --- | --- | --- | --- | --- |
 | IQ4_XS | 4.25 | **192** | 164 | **153** |
+| Q4_K_M-0o-max | 4.27 | - | - | - |
+| Q4_K_M-0o | 4.39 | - | - | - |
 | Q4_K | 4.5 | 237 | 165 | 294 |
 | Q4_0 | 4.5 | 209 | 176 | 222 |
 | Q4_1 | 5.0 | 221 | **159** | 207 |
@@ -201,8 +203,6 @@ The type choice was measured on the GPU builds; CPU builds were not measured. Wh
 | NVFP4 | 4.5 | 197 | 184 | 433 |
 | MXFP4 | 4.25 | 202 | 173 | 261 |
 | Q8_0 | 8.5 | 417 | 291 | 291 |
-| Q4_K_M-0o | 4.39 | - | - | - |
-| Q4_K_M-0o-max | 4.27 | - | - | - |
 
 Q4_K_M-0o and Q4_K_M-0o-max are the careful and max files converted from Qwen3.8-27B UD-Q4_K_M (4.82 bits per weight on average); their bits per weight are averages over the whole file. They mix several tensor types, so the per-matrix timings do not apply; their end-to-end speed is in the tables above.
 
