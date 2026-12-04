@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "hf-gguf.h"
 #include "bonsai-quant.h"
+#include "oo-quant.h"
 #include "server-http.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
@@ -112,6 +113,10 @@ int llama_server(int argc, char ** argv) {
 
     if (!params.bonsai_quant.empty()) {
         return server_run_bonsai_quant(params.bonsai_quant, params.cpuparams.n_threads);
+    }
+
+    if (!params.oo_quant.empty()) {
+        return server_run_oo_quant(params.oo_quant, params.cpuparams.n_threads);
     }
 
     llama_backend_init();

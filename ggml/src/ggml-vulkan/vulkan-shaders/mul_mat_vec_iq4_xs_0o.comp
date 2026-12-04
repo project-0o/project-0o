@@ -1,0 +1,109 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// 0o: dedicated IQ4_XS mat-vec. The generic mul_mat_vec path handles 8 weights per step and decodes
+// the sub-block scale (scales_l, scales_h and d: three loads) and the quants byte-wise for each step,
+// which made IQ4_XS ~3x slower than Q4_0 on GPUs without integer dot products (Pascal). Here each
+// invocation takes one 32-weight sub-block of a 136-byte superblock at a time:
+// - the superblock is read as 32-bit words: word 0 = d | scales_h << 16, word 1 = scales_l,
+//   words 2..33 = qs; a sub-block's 16 quant bytes are 4 consecutive words, so neighbouring
+//   invocations read neighbouring 16-byte chunks;
+// - the sub-block scale is decoded once, the 4-bit indices go through the shared-memory table,
+//   low nibbles pair with elements 0..15 and high nibbles with 16..31, B is read as vec4.
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A_IQ4_XS_U32 {uint32_t data_a_iq4xs_u32[];};
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+vec4 iq4_lo(const uint w) {
+    return vec4(kvalues_iq4nl[w & 0xFu], kvalues_iq4nl[(w >> 8) & 0xFu], kvalues_iq4nl[(w >> 16) & 0xFu], kvalues_iq4nl[(w >> 24) & 0xFu]);
+}
+
+vec4 iq4_hi(const uint w) {
+    return vec4(kvalues_iq4nl[(w >> 4) & 0xFu], kvalues_iq4nl[(w >> 12) & 0xFu], kvalues_iq4nl[(w >> 20) & 0xFu], kvalues_iq4nl[w >> 28]);
+}
+
+void calc_subblock(const uint a_offset, const uint b_offset, const uint kb, const uint ib32, const uint num_blocks_per_row,
+                   const uint first_row, const uint num_rows) {
+    const uint y_idx = kb * QUANT_K + 32u * ib32;
+
+    // weights of every row first (6 words per row), then each B chunk is read once for all rows:
+    // Pascal does not cache global loads in L1, so re-reading B per row costs an L2 round trip
+    FLOAT_TYPE dl[NUM_ROWS];
+    uint       qw[NUM_ROWS][4];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        if (n >= num_rows) {
+            break;
+        }
+        const uint base = (a_offset + (first_row + n) * num_blocks_per_row + kb) * 34u;
+        const uint w0 = data_a_iq4xs_u32[base];
+        const uint w1 = data_a_iq4xs_u32[base + 1u];
+        const uint ls = ((w1 >> (4u * ib32)) & 0xFu) | (((w0 >> (16u + 2u * ib32)) & 3u) << 4);
+        dl[n] = FLOAT_TYPE(unpackHalf2x16(w0).x * float(int(ls) - 32));
+        const uint q = base + 2u + 4u * ib32;
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            qw[n][k] = data_a_iq4xs_u32[q + k];
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b = (j * p.batch_stride_b + b_offset + y_idx) / 4u;
+        vec4 bv[8];
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            bv[k] = vec4(data_b_v4[b + k]);
+        }
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (n >= num_rows) {
+                break;
+            }
+            FLOAT_TYPE acc = FLOAT_TYPE(
+                dot(iq4_lo(qw[n][0]), bv[0]) + dot(iq4_lo(qw[n][1]), bv[1]) +
+                dot(iq4_lo(qw[n][2]), bv[2]) + dot(iq4_lo(qw[n][3]), bv[3]) +
+                dot(iq4_hi(qw[n][0]), bv[4]) + dot(iq4_hi(qw[n][1]), bv[5]) +
+                dot(iq4_hi(qw[n][2]), bv[6]) + dot(iq4_hi(qw[n][3]), bv[7]));
+            temp[j][n] = fma(dl[n], acc, temp[j][n]);
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint num_subblocks      = num_blocks_per_row * 8u;
+    const uint tid = gl_LocalInvocationID.x;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint s = tid; s < num_subblocks; s += gl_WorkGroupSize.x) {
+        calc_subblock(a_offset, b_offset, s / 8u, s % 8u, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    init_iq_shmem(gl_WorkGroupSize);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

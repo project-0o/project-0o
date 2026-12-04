@@ -748,6 +748,34 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // 0o: DFlash drafts default to 7 tokens per step (clamped to the trained block size - 1) instead of the
+    // generic 3, and to 5 while more than one sequence is drafting (common/speculative.cpp). Qwen3.8-27B +
+    // DFlash2 (block 8), one request: 3 -> 7 tokens about +30% decode; 3 requests: 5 tokens beat 7 by 10%.
+    // Set here, before the server sizes recurrent-state snapshots and draft outputs from n_max.
+    if (!params.speculative.draft.n_max_set &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end()) {
+        params.speculative.draft.n_max = 7;
+    }
+
+    // 0o: --memory-saver-4bit. only values still at their defaults change. K stays q8_0: a q4_0 K cache
+    // raised qwen3-0.6b's KL divergence to 1.35 (PPL 17.3 -> 50.4), a q4_0 V cache only to 0.0105
+    // (wikitext-2, 20 x 2048, vs an f16 cache; q8_0/q8_0 0.0026, noise floor 0.0014).
+    if (params.memory_saver_4bit) {
+        if (!params.cache_type_v_set && params.cache_type_v == GGML_TYPE_Q8_0) {
+            params.cache_type_v = GGML_TYPE_Q4_0;
+        }
+        if (params.n_ctx_checkpoints == 32) {
+            params.n_ctx_checkpoints = 8;
+        }
+        if (params.cache_ram_mib == 8192) {
+            params.cache_ram_mib = 2048;
+        }
+        LOG_INF("memory-saver-4bit: KV cache %s K / %s V, %d context checkpoints per slot, %d MiB RAM prompt cache\n",
+                ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
+                params.n_ctx_checkpoints, params.cache_ram_mib);
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -2702,6 +2730,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--0o-quant"}, "FILE",
+        "0o: requantize a GGUF model for this engine and exit without\n"
+        "starting the server. writes two files in the current\n"
+        "directory: <name>-0o.gguf (careful: 8-bit and higher stays\n"
+        "high quality, 5-6 bit tensors become 4-bit) and\n"
+        "<name>-0o-max.gguf (fastest: large matrices use the fastest\n"
+        "4-bit type). -t sets the thread count",
+        [](common_params & params, const std::string & value) {
+            params.oo_quant = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--pp-opt"},
         "0o: prompt-processing (prefill) speed optimizations, build-aware.\n"
         "all builds raise the default -b/-ub to 4096. on the vulkan build,\n"
@@ -2715,12 +2755,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_PP_OPT"));
     add_opt(common_arg(
         {"--custom-Q4-kernels"},
-        "0o: experimental CUDA kernels for Q4_K single-token decode: the Q4_K\n"
-        "tensors of Q4_K_M models, fused gate/up, and MoE expert matmuls.\n"
-        "Q6_K and other types, prefill, multi-token batches (speculative\n"
-        "verify), and other backends keep their defaults. off by default",
-        [](common_params & params) {
-            params.custom_q4_kernels = true;
+        {"--no-custom-Q4-kernels"},
+        "0o: custom CUDA kernels for single-token decode of 4-bit weights\n"
+        "(Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, MXFP4, NVFP4): plain matmuls, fused\n"
+        "gate/up, and MoE expert matmuls. By default each GPU generation uses\n"
+        "them only for the types where they were measured faster there (the\n"
+        "default kernels otherwise); --custom-Q4-kernels uses them for every\n"
+        "type, --no-custom-Q4-kernels never. Same integer math as the default\n"
+        "kernels; float sums are added in a different order. Prefill and\n"
+        "other backends keep their defaults. --no-custom-Q4-kernels also turns\n"
+        "off the 2-8 token (speculative verification) kernels.",
+        [](common_params & params, bool value) {
+            params.custom_q4_kernels = value ? 1 : 0;
         }
     ).set_env("LLAMA_ARG_CUSTOM_Q4_KERNELS"));
     add_opt(common_arg(
@@ -2734,6 +2780,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.pp_opt_4bit = true;
         }
     ).set_env("LLAMA_ARG_PP_OPT_4BIT"));
+    add_opt(common_arg(
+        {"--memory-saver-4bit"},
+        "0o: use less memory without slowing decode. q4_0 V cache with the\n"
+        "q8_0 K cache kept (a 4-bit K cache breaks models with large key\n"
+        "outliers such as Qwen3), at most 8 context checkpoints per slot\n"
+        "(default 32) and a 2048 MiB RAM prompt cache (default 8192).\n"
+        "-ctv, --ctx-checkpoints and --cache-ram given explicitly win.\n"
+        "KV cache about 24% smaller; small quality cost (KL divergence\n"
+        "about 0.01 vs an f16 cache)",
+        [](common_params & params) {
+            params.memory_saver_4bit = true;
+        }
+    ).set_env("LLAMA_ARG_MEMORY_SAVER_4BIT"));
     add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
         "keep all Mixture of Experts (MoE) weights in the CPU",
@@ -3672,6 +3731,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-loop-prevention"},
+        "detect repetition loops in the model's reasoning: on the first loop a short note is added to the reasoning\n"
+        "telling the model to move on; on a second loop the reasoning is ended and the model writes its answer\n"
+        "(per request: \"reasoning_loop_prevention\": true/false; default: off)",
+        [](common_params & params) {
+            params.sampling.reasoning_loop_prevention = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_PREVENTION"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {
@@ -4080,9 +4148,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+        string_format("number of tokens to draft for speculative decoding (default: %d; DFlash drafts: 7, 5 with several requests in flight)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(

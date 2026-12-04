@@ -901,6 +901,34 @@ static void handle_media(
     }
 }
 
+// 0o: the template's name for a requested reasoning effort level, or "" when the template has no
+// reasoning_effort variable or no matching level. Templates name their levels differently (Qwen3.8:
+// low/medium/xhigh, Inkling 2: none..max), so the closest level that appears quoted in the template is used.
+static std::string template_reasoning_effort(const std::string & src, const std::string & level) {
+    if (src.find("reasoning_effort") == std::string::npos) {
+        return "";
+    }
+    static const std::map<std::string, std::vector<std::string>> candidates = {
+        {"none",    {"none", "minimal", "low"}},
+        {"minimal", {"minimal", "low"}},
+        {"low",     {"low", "minimal"}},
+        {"medium",  {"medium"}},
+        {"high",    {"high", "xhigh", "max"}},
+        {"xhigh",   {"xhigh", "max", "high"}},
+        {"max",     {"max", "xhigh", "high"}},
+    };
+    const auto it = candidates.find(level);
+    if (it == candidates.end()) {
+        return "";
+    }
+    for (const auto & name : it->second) {
+        if (src.find("'" + name + "'") != std::string::npos || src.find("\"" + name + "\"") != std::string::npos) {
+            return name;
+        }
+    }
+    return "";
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
@@ -1076,6 +1104,18 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
+    // 0o: a request's reasoning_effort (OpenAI field, or Anthropic output_config.effort) selects the template's
+    // own reasoning_effort level; an explicit chat_template_kwargs.reasoning_effort in the request wins
+    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()
+            && !chat_template_kwargs_object.contains("reasoning_effort")) {
+        const std::string level  = body.at("reasoning_effort").get<std::string>();
+        const std::string mapped = template_reasoning_effort(common_chat_templates_source(opt.tmpls.get()), level);
+        if (!mapped.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(mapped).dump();
+        }
+        SRV_DBG("reasoning_effort '%s' -> template level '%s'\n", level.c_str(), mapped.c_str());
+    }
+
     // parse the "enable_thinking" kwarg to override the default value
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {
@@ -1129,6 +1169,7 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_end_tag"] = chat_params.thinking_end_tag;
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
+            llama_params["reasoning_loop_prevention"] = json_value(body, "reasoning_loop_prevention", opt.reasoning_loop_prevention);
         }
     }
 

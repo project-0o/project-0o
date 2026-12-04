@@ -1815,13 +1815,14 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.colibri_opt = true;
     }
 
-    if (params.custom_q4_kernels) {
+    if (params.custom_q4_kernels >= 0) {
+        // 0o: unset = per-GPU automatic choice in ggml-cuda, 1 = always, 0 = never
 #ifdef _WIN32
-        _putenv((char *) "GGML_CUDA_CUSTOM_Q4_KERNELS=1");
+        _putenv((char *) (params.custom_q4_kernels ? "GGML_CUDA_CUSTOM_Q4_KERNELS=1" : "GGML_CUDA_CUSTOM_Q4_KERNELS=0"));
 #else
-        setenv("GGML_CUDA_CUSTOM_Q4_KERNELS", "1", 0);
+        setenv("GGML_CUDA_CUSTOM_Q4_KERNELS", params.custom_q4_kernels ? "1" : "0", 0);
 #endif
-        LOG_INF("custom-Q4-kernels: experimental CUDA Q4_K single-token decode kernels requested\n");
+        LOG_INF("custom-Q4-kernels: %s\n", params.custom_q4_kernels ? "used for every 4-bit type" : "disabled");
     }
 
     // 0o: --pp-opt-4bit: pp-opt plus a 4-bit KV cache. the 0o default is

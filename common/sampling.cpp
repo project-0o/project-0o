@@ -302,13 +302,28 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_loop_prevention)) {
         rbudget = common_reasoning_budget_init(
             vocab,
             params.reasoning_budget_start,
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
             params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+
+        if (params.reasoning_loop_prevention) {
+            // 0o: thresholds from recorded reasoning traces: the loops seen (Qwen3.8-27B xhigh, one sentence
+            // template with one word changing) reach 60+ repeats of a 20-token sequence within 2048 tokens;
+            // the most repetitive healthy traces (lists, code drafts) stay at 10 or fewer
+            static const char * nudge =
+                "\n\nWait, I am going in circles: I keep repeating the same thought with small variations. "
+                "That point is settled, so I will stop repeating it and move on to the next open question, "
+                "or to the final answer if nothing is left.\n\n";
+            static const char * stop =
+                "\n\nI keep repeating myself, so I will stop thinking here and write the final answer from what I have established.\n";
+            std::vector<llama_token> break_tokens = common_tokenize(vocab, stop, false, true);
+            break_tokens.insert(break_tokens.end(), params.reasoning_budget_end.begin(), params.reasoning_budget_end.end());
+            common_reasoning_budget_set_loop_guard(rbudget, common_tokenize(vocab, nudge, false, true), break_tokens, 20, 2048, 16);
+        }
 
         for (const auto & token : prefill_tokens) {
             llama_sampler_accept(rbudget, token);

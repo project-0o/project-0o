@@ -183,11 +183,7 @@ bool ggml_cuda_mul_mat_vec_q4_k_custom(
         float * dst, int64_t ncols_x, int64_t nrows_x, int64_t stride_row_x, int64_t nchannels_dst,
         int64_t nchannels_y, int64_t stride_channel_x, int64_t stride_channel_y, int64_t stride_channel_dst,
         cudaStream_t stream) {
-    static const bool enabled = []() {
-        const char * env = getenv("GGML_CUDA_CUSTOM_Q4_KERNELS");
-        return env != nullptr && atoi(env) != 0;
-    }();
-    if (!enabled || ncols_x % QK_K != 0 || nrows_x <= 0 || nchannels_dst <= 0 || nchannels_dst > 65535 ||
+    if (ncols_x % QK_K != 0 || nrows_x <= 0 || nchannels_dst <= 0 || nchannels_dst > 65535 ||
             nrows_x > INT_MAX/2 || (ids && nchannels_y <= 0)) {
         return false;
     }

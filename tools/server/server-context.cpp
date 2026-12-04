@@ -1577,6 +1577,7 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
+            chat_params.reasoning_loop_prevention = params_base.sampling.reasoning_loop_prevention;
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());

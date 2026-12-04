@@ -602,6 +602,15 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         }
     }
 
+    // 0o: Anthropic effort (output_config.effort, e.g. Claude Code's /effort) -> OpenAI-style reasoning_effort,
+    // which the chat params parser maps onto the model template's own reasoning_effort levels
+    if (body.contains("output_config") && body.at("output_config").is_object()) {
+        const json & output_config = body.at("output_config");
+        if (output_config.contains("effort") && output_config.at("effort").is_string()) {
+            oai_body["reasoning_effort"] = output_config.at("effort");
+        }
+    }
+
     // Handle Anthropic-specific metadata param
     if (body.contains("metadata")) {
         json metadata = json_value(body, "metadata", json::object());

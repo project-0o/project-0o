@@ -44,3 +44,15 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
 // Manually transition the reasoning budget sampler into the FORCING state.
 // Returns true if the transition occurred.
 bool common_reasoning_budget_force(struct llama_sampler * smpl);
+
+// 0o: enable the reasoning loop guard (--reasoning-loop-prevention). While reasoning, a hash of every
+// `ngram`-token sequence is counted over the last `window` tokens; when one sequence repeats `repeats`
+// times the first detection forces nudge_tokens into the reasoning (which then continues) and later
+// detections force break_tokens (a message followed by the end tag).
+void common_reasoning_budget_set_loop_guard(
+        struct llama_sampler           * smpl,
+        const std::vector<llama_token> & nudge_tokens,
+        const std::vector<llama_token> & break_tokens,
+        int32_t                          ngram,
+        int32_t                          window,
+        int32_t                          repeats);

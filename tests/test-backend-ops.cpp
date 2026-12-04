@@ -9094,20 +9094,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
-    // 0o: --custom-Q4-kernels shapes (run with GGML_CUDA_CUSTOM_Q4_KERNELS=1 to exercise them):
+    // 0o: custom decode kernel shapes (run with GGML_CUDA_CUSTOM_Q4_KERNELS=1 to exercise them):
     // widths that pick 2, 4 and 8 superblock slots per row, odd row counts, MUL_MAT_ID with one token
+    for (ggml_type type_k : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
     for (int64_t k : {512, 768, 1280, 2048, 2560, 4096, 5120}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 17, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_k, GGML_TYPE_F32, 17, 1, k, {1, 1}, {1, 1}));
         for (bool b : {false, true}) {
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, b, 33, 1, k));
+            test_cases.emplace_back(new test_mul_mat_id(type_k, GGML_TYPE_F32, 8, 2, b, 33, 1, k));
         }
     }
-    test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 64, 2560,
+    test_cases.emplace_back(new test_mul_mat_vec_fusion(type_k, GGML_GLU_OP_SWIGLU, 1, 64, 2560,
         false, 1, 1, false, true, true, false, {1, 1}));
     for (bool with_bias : {false, true}) {
         for (bool b : {false, true}) {
-            test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 33, 2560,
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type_k, GGML_GLU_OP_SWIGLU, 1, 33, 2560,
                 true, 8, 2, b, with_bias, true, false, {1, 1}));
+        }
+    }
+    }
+    // 0o: 2-8 token kernels (custom-mmvq-nc-kernels.cu): short rows (4 slots / fewer lanes per row),
+    // rows not a multiple of the slot count, row counts that leave a partial CTA
+    for (ggml_type type_k : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int n = 2; n <= 8; ++n) {
+            for (int64_t k : {256, 1024, 2304, 5120}) {
+                test_cases.emplace_back(new test_mul_mat(type_k, GGML_TYPE_F32, 37, n, k, {1, 1}, {1, 1}));
+            }
         }
     }
 
@@ -9618,6 +9629,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // 0o: DFlash2 selector candidates (vocab 248320, block of 6, k = 16) and the small-k kernel's limits
+    for (int k : {16, 32}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 6, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 6, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4096*4096/k, 1, 1, 1}, k));
+    }
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -9844,6 +9861,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // mixed quant and Q1_0 test cases
+    // 0o: q8_0 K/V read directly by the MMA kernel for 2-8 tokens (head sizes 128/256, GQA 1/2/4/6/8,
+    // partial KV blocks, softcap)
+    // and q8_0 K + q4_0 V (--memory-saver-4bit), including single tokens (vector kernel) and prefill
+    for (ggml_type type_V : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int hs : {128, 256}) {
+            for (int nr2 : {1, 2, 4, 6, 8}) {
+                for (int nb : {3, 6, 8}) {
+                    for (int kv : {512, 1024 + 256}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));
+                    }
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {6, 1}, 512, 6, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {6, 1}, 512, 6, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));
+            if (type_V == GGML_TYPE_Q4_0) {
+                for (int nb : {1, 2, 32}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {6, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
@@ -10136,6 +10174,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // 0o: single-token decode shapes of a 27B dense model (5120 hidden, 17408 FFN, 248320 vocab)
+    // and the 2-8 token batches of speculative decoding verification
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_PTQ1_0,
+                             GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S}) {
+        for (int n : {1, 2, 4, 6, 8}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 248320, n, 5120, {1, 1}, {1, 1}));
+        }
+    }
+
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS}) {
@@ -10183,6 +10232,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // 0o: 27B speculative decoding verification attention (6 tokens, GQA 6, head size 256), q8_0 vs f16 K/V
+    for (int kv : {4096, 40960, 131072}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
@@ -10261,6 +10318,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 16, 1, 1}));
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 6, 1, 1}, 16)); // 0o: DFlash2 selector
     for (auto k : {1, 10, 40, 400}) {
         for (auto nrows : {1, 16}) {
             for (auto cols : {k, 1000, 65000, 200000}) {

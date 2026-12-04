@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct token_matcher {
@@ -50,7 +51,64 @@ struct common_reasoning_budget_ctx {
 
     // for forcing
     size_t force_pos;         // next position in forced_tokens to force
+
+    // 0o: reasoning loop guard (--reasoning-loop-prevention). While counting, every reasoning token adds the
+    // hash of the last `ngram` tokens to a sliding window of `window` tokens; when one hash occurs `repeats`
+    // times in the window the model is looping. The first time a nudge is forced into the reasoning and
+    // reasoning continues; the next time the reasoning is closed with break_tokens (message + end tag).
+    bool loop_guard = false;
+    int32_t loop_ngram   = 20;
+    int32_t loop_window  = 2048;
+    int32_t loop_repeats = 16;
+    std::vector<llama_token> loop_nudge_tokens;
+    std::vector<llama_token> loop_break_tokens;
+    std::vector<llama_token> loop_tokens;          // reasoning tokens since the last reset
+    std::vector<uint64_t> loop_hashes;             // ring buffer of n-gram hashes (size loop_window)
+    std::unordered_map<uint64_t, int32_t> loop_counts;
+    int32_t loop_detections = 0;
+    int forcing = 0; // sequence being forced: 0 = forced_tokens, 1 = loop nudge, 2 = loop break
 };
+
+static void loop_guard_reset(common_reasoning_budget_ctx * ctx) {
+    ctx->loop_tokens.clear();
+    ctx->loop_counts.clear();
+    std::fill(ctx->loop_hashes.begin(), ctx->loop_hashes.end(), 0);
+}
+
+// returns true when the newest n-gram completes a loop
+static bool loop_guard_push(common_reasoning_budget_ctx * ctx, llama_token token) {
+    ctx->loop_tokens.push_back(token);
+    const int64_t n = (int64_t) ctx->loop_tokens.size();
+    if (n < ctx->loop_ngram) {
+        return false;
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = n - ctx->loop_ngram; i < n; i++) {
+        h = (h ^ (uint64_t) (uint32_t) ctx->loop_tokens[i]) * 1099511628211ull;
+    }
+    h |= 1; // 0 marks an empty ring slot
+    const int64_t idx = n - ctx->loop_ngram;  // index of this n-gram
+    uint64_t & slot = ctx->loop_hashes[idx % ctx->loop_window];
+    if (slot != 0) {
+        auto it = ctx->loop_counts.find(slot);
+        if (it != ctx->loop_counts.end() && --it->second == 0) {
+            ctx->loop_counts.erase(it);
+        }
+    }
+    slot = h;
+    return ++ctx->loop_counts[h] >= ctx->loop_repeats;
+}
+
+static void force_sequence(common_reasoning_budget_ctx * ctx, int seq) {
+    ctx->state = REASONING_BUDGET_FORCING;
+    ctx->force_pos = 0;
+    ctx->forcing = seq;
+    ctx->end_matcher.reset();
+}
+
+static const std::vector<llama_token> & forcing_tokens(const common_reasoning_budget_ctx * ctx) {
+    return ctx->forcing == 1 ? ctx->loop_nudge_tokens : ctx->forcing == 2 ? ctx->loop_break_tokens : ctx->forced_tokens;
+}
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
@@ -92,33 +150,46 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
             if (ctx->state == REASONING_BUDGET_WAITING_UTF8) {
                 if (utf8_complete) {
-                    ctx->state = REASONING_BUDGET_FORCING;
-                    ctx->force_pos = 0;
-                    ctx->end_matcher.reset();
+                    force_sequence(ctx, 0);
                     COM_TRC("%s", "UTF-8 complete, now forcing end sequence\n");
                 }
             } else if (ctx->state == REASONING_BUDGET_COUNTING) {
                 ctx->remaining--;
                 if (ctx->remaining <= 0) {
                     if (utf8_complete) {
-                        ctx->state = REASONING_BUDGET_FORCING;
-                        ctx->force_pos = 0;
-                        ctx->end_matcher.reset();
+                        force_sequence(ctx, 0);
                         COM_TRC("%s", "budget exhausted, forcing end sequence\n");
                     } else {
                         ctx->state = REASONING_BUDGET_WAITING_UTF8;
                         ctx->end_matcher.reset();
                         COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
                     }
+                } else if (ctx->loop_guard && loop_guard_push(ctx, token) && utf8_complete) {
+                    // 0o: a loop: nudge once, then end the reasoning
+                    ctx->loop_detections++;
+                    const bool nudge = ctx->loop_detections == 1 && !ctx->loop_nudge_tokens.empty();
+                    LOG_WRN("reasoning loop detected (a %d-token sequence repeated %d times within %d tokens), %s\n",
+                            ctx->loop_ngram, ctx->loop_repeats, ctx->loop_window,
+                            nudge ? "injecting a nudge" : "ending the reasoning");
+                    force_sequence(ctx, nudge ? 1 : 2);
+                    loop_guard_reset(ctx);
                 }
             }
             break;
         }
         case REASONING_BUDGET_FORCING:
             ctx->force_pos++;
-            if (ctx->force_pos >= ctx->forced_tokens.size()) {
-                ctx->state = REASONING_BUDGET_DONE;
-                COM_TRC("%s", "forced sequence complete, done\n");
+            if (ctx->force_pos >= forcing_tokens(ctx).size()) {
+                if (ctx->forcing == 1) {
+                    // 0o: the nudge is part of the reasoning; keep reasoning (and watching)
+                    ctx->state = REASONING_BUDGET_COUNTING;
+                    ctx->forcing = 0;
+                    ctx->end_matcher.reset();
+                    COM_TRC("%s", "loop nudge complete, reasoning continues\n");
+                } else {
+                    ctx->state = REASONING_BUDGET_DONE;
+                    COM_TRC("%s", "forced sequence complete, done\n");
+                }
             }
             break;
         case REASONING_BUDGET_DONE:
@@ -148,11 +219,12 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    if (ctx->force_pos >= ctx->forced_tokens.size()) {
+    const auto & seq = forcing_tokens(ctx);
+    if (ctx->force_pos >= seq.size()) {
         return;
     }
 
-    const llama_token forced = ctx->forced_tokens[ctx->force_pos];
+    const llama_token forced = seq[ctx->force_pos];
 
     // set all logits to -inf except the forced token
     for (size_t i = 0; i < cur_p->size; i++) {
@@ -169,6 +241,9 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->start_matcher.reset();
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
+    ctx->forcing = 0;
+    ctx->loop_detections = 0;
+    loop_guard_reset(ctx);
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
@@ -227,6 +302,17 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .remaining     = */ budget,
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
+            /* .loop_guard    = */ false,
+            /* .loop_ngram    = */ 20,
+            /* .loop_window   = */ 2048,
+            /* .loop_repeats  = */ 16,
+            /* .loop_nudge_tokens = */ {},
+            /* .loop_break_tokens = */ {},
+            /* .loop_tokens   = */ {},
+            /* .loop_hashes   = */ {},
+            /* .loop_counts   = */ {},
+            /* .loop_detections = */ 0,
+            /* .forcing       = */ 0,
         }
     );
 }
@@ -267,4 +353,26 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
     COM_TRC("%s", "forced into forcing state (manual transition)\n");
 
     return true;
+}
+
+void common_reasoning_budget_set_loop_guard(
+        struct llama_sampler           * smpl,
+        const std::vector<llama_token> & nudge_tokens,
+        const std::vector<llama_token> & break_tokens,
+        int32_t                          ngram,
+        int32_t                          window,
+        int32_t                          repeats) {
+    if (!smpl || ngram <= 0 || window <= 0 || repeats <= 1) {
+        return;
+    }
+    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+    ctx->loop_guard        = true;
+    ctx->loop_ngram        = ngram;
+    ctx->loop_window       = window;
+    ctx->loop_repeats      = repeats;
+    ctx->loop_nudge_tokens = nudge_tokens;
+    ctx->loop_break_tokens = break_tokens;
+    ctx->loop_hashes.assign(window, 0);
+    ctx->loop_detections   = 0;
+    loop_guard_reset(ctx);
 }

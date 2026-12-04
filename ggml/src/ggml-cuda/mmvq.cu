@@ -1494,11 +1494,40 @@ void ggml_cuda_mul_mat_vec_q(
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-    // 0o: --custom-Q4-kernels: single-token Q4_K, plain (2-D) or MUL_MAT_ID with one token
-    if (src0->type == GGML_TYPE_Q4_K && ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
+    // 0o: custom 4-bit decode kernels (per-GPU automatic choice, see ggml_cuda_custom_q4_use)
+    const bool custom_q4 = ggml_cuda_custom_q4_use(src0->type, ggml_cuda_info().devices[ctx.device].cc);
+    // single-token Q4_K, plain (2-D) or MUL_MAT_ID with one token
+    if (custom_q4 && src0->type == GGML_TYPE_Q4_K && ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
             (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
             ggml_cuda_mul_mat_vec_q4_k_custom(src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00, ne01, s01,
                 nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
+        return;
+    }
+    // the other 4-bit types, same shapes
+    if (custom_q4 && (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_IQ4_NL ||
+         src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_NVFP4) &&
+            ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
+            (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
+            ggml_cuda_mul_mat_vec_q4x_custom(src0->type, src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d,
+                ne00, ne01, s01, nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
+        return;
+    }
+
+    // Q5_K and Q6_K, same shapes
+    if (custom_q4 && (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
+            ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
+            (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
+            ggml_cuda_mul_mat_vec_q56k_custom(src0->type, src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d,
+                ne00, ne01, s01, nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
+        return;
+    }
+
+    // 2-8 tokens (speculative decoding verification), plain 2-D matmuls without fusion
+    if (!ids && ncols_dst >= 2 && ncols_dst <= 8 && nchannels_dst == 1 && ne02 == 1 && ne03 == 1 && ne3 == 1 &&
+            fusion_local.gate == nullptr && fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr &&
+            ggml_cuda_custom_nc_use(src0->type, ggml_cuda_info().devices[ctx.device].cc) &&
+            ggml_cuda_mul_mat_vec_nc_custom(src0->type, src0->data, src1_q8_1.get(), dst_d, ne00, ne01, ncols_dst,
+                s01, stride_col_y, stride_col_dst, stream)) {
         return;
     }
 

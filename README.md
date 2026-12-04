@@ -1,8 +1,8 @@
 # Project 0o
 
-Project 0o is an inference engine and server focused on efficient GGUF inference. It includes both OpenAI- and Anthropic-compatible APIs (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`), a web UI, and numerous optional and default optimizations for faster and cheaper inference: continuous batching with fair prefill scheduling, speculative decoding with DFlash2 drafts, MoE memory and expert-streaming options, custom CUDA decode kernels, and a RAM + disk prompt cache that can persist across restarts.
+Project 0o is an inference engine and server focused on efficient GGUF inference. It includes both OpenAI- and Anthropic-compatible APIs (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`), a web UI, and numerous optional and default optimizations for faster and cheaper inference: continuous batching with fair prefill scheduling, speculative decoding with DFlash2 drafts, MoE memory and expert-streaming options, custom CUDA decode kernels, a RAM + disk prompt cache that can persist across restarts, and `--0o-quant`, which requantizes GGUF models into faster files for this engine.
 
-Default optimizations keep model output quality unchanged. Options that trade quality for speed or memory (for example `--lossy`, `--expert-opt`, and `--pp-opt-4bit`) are always opt-in flags.
+Default optimizations keep model output quality unchanged. Options that trade quality for speed or memory (for example `--lossy`, `--expert-opt`, `--pp-opt-4bit`, `--memory-saver-4bit`, and the `-0o-max` file written by `--0o-quant`) are always opt-in.
 
 Prebuilt binaries target DGX Spark, Tesla P100, generic Vulkan GPUs (AMD and NVIDIA), and x86-64 CPUs.
 
@@ -150,6 +150,64 @@ Checkpoints that already ship 4-bit NVFP4 weights (for example Inkling 2's exper
 
 Conversion requires Python 3 with `venv` and `pip`. On first use, missing Python packages are installed into the isolated `~/.cache/0o/hf-gguf/venv` environment rather than into the system Python. The converter source is embedded in the executable. Keep enough free disk space for the source checkpoint, a temporary F16 GGUF, and the final Q4_K_M or Q8_0 file; temporary GGUFs are removed when conversion finishes. Set `HF_TOKEN` or pass `-hft TOKEN` for private/gated repositories. `OO_HF_GGUF_PYTHON` can select a different Python 3 executable.
 
+## Requantize for Project 0o with `--0o-quant`
+
+`--0o-quant FILE.gguf` requantizes a GGUF model for this engine, writes two files in the current directory, and exits without starting the server. `-t N` sets the number of threads.
+
+```bash
+./0o-engine-spark --0o-quant Qwen3.8-27B-UD-Q4_K_M.gguf -t 16
+# creates Qwen3.8-27B-UD-Q4_K_M-0o.gguf      (careful)
+#     and Qwen3.8-27B-UD-Q4_K_M-0o-max.gguf  (fastest)
+```
+
+| File | What changes | Use it when |
+| --- | --- | --- |
+| `<name>-0o.gguf` (careful) | Tensors of 8 bits or more keep that quality: Q8_0 stays Q8_0 and F16/BF16/F32 weights become Q8_0. 5-6 bit tensors (Q5_0, Q5_1, Q5_K, Q6_K) become Q4_K. 4-bit and smaller tensors are copied unchanged. | You want a faster model without a measurable quality loss. |
+| `<name>-0o-max.gguf` (fastest) | Every large weight matrix becomes IQ4_XS, the 4-bit type with the fastest decode in this engine, whatever it was before. Small tensors (under about a million weights) and the token embeddings follow the careful rules: they cost almost nothing to read and are sensitive. | You want the most speed and accept a small quality loss. |
+
+Both files keep the tensors that quantization never touches (norms, MoE routers, convolutions, Inkling loop controllers) exactly as they are. Rows whose length is not a multiple of 256 use IQ4_NL instead of Q4_K/IQ4_XS.
+
+Start from a 4-bit file (for example Q4_K_M) to get a 4-bit careful file. Run on a BF16 or F16 model, the careful file is Q8_0 throughout (higher quality, about twice the size), and the max file is the 4-bit one.
+
+Qwen3.8-27B, starting from Unsloth's UD-Q4_K_M, DGX Spark, temperature 0 (decode t/s; quality on wikitext-2, 20 x 2048 tokens, against the source file):
+
+| File | Size | Decode, no draft | With DFlash2 Q4_0 draft (prose / code) | Perplexity | KL divergence |
+| --- | --- | --- | --- | --- | --- |
+| UD-Q4_K_M (source) | 16.5 GB | 12.8 t/s | - | 6.036 | - |
+| `-0o` (careful) | 15.0 GB | 13.8 t/s | 28.7 / 57.5 t/s | 6.029 | 0.029 |
+| `-0o-max` | 14.6 GB | 14.9 t/s | 32.9 / 67.6 t/s | 6.099 (+1.1%) | 0.034 |
+
+Qwen3.5-4B Q4_K_M (ggml-org) on a Tesla P100, temperature 0, decode t/s:
+
+| File | Size | `0o-engine-p100` (CUDA) | `0o-engine-vulkan` |
+| --- | --- | --- | --- |
+| Q4_K_M (source) | 3.0 GB | 60.8 | 53.3 |
+| `-0o` (careful) | 3.0 GB | 60.8 | 53.4 |
+| `-0o-max` | 2.25 GB | 72.1 (+19%) | 64.3 (+21%) |
+
+That Q4_K_M file has no 5-6 bit tensors (its higher-precision tensors are Q8_0), so its careful file is the same as the source; the careful file helps models that use Q5_K/Q6_K, such as most Q4_K_M files from llama-quantize and Unsloth's UD files.
+
+The same model run twice with different batch sizes gives a KL divergence of 0.005, so the careful file is close to the source while still measurably different; its perplexity does not change. Using IQ4_XS for the careful file's 5-6 bit tensors was faster but raised perplexity by 1.5%, so the careful file uses Q4_K.
+
+The type choice was measured on the GPU builds; CPU builds were not measured. Why IQ4_XS for the max file: single-token decode time of a 17408 x 5120 matrix (microseconds, lower is better; Spark with the GPU idle, P100 without other load):
+
+| Type | Bits/weight | DGX Spark (CUDA) | Tesla P100 (CUDA) | Tesla P100 (Vulkan) |
+| --- | --- | --- | --- | --- |
+| IQ4_XS | 4.25 | **192** | 164 | **153** |
+| Q4_K | 4.5 | 237 | 165 | 294 |
+| Q4_0 | 4.5 | 209 | 176 | 222 |
+| Q4_1 | 5.0 | 221 | **159** | 207 |
+| IQ4_NL | 4.5 | 210 | 187 | 173 |
+| NVFP4 | 4.5 | 197 | 184 | 433 |
+| MXFP4 | 4.25 | 202 | 173 | 261 |
+| Q8_0 | 8.5 | 417 | 291 | 291 |
+| Q4_K_M-0o | 4.39 | - | - | - |
+| Q4_K_M-0o-max | 4.27 | - | - | - |
+
+Q4_K_M-0o and Q4_K_M-0o-max are the careful and max files converted from Qwen3.8-27B UD-Q4_K_M (4.82 bits per weight on average); their bits per weight are averages over the whole file. They mix several tensor types, so the per-matrix timings do not apply; their end-to-end speed is in the tables above.
+
+IQ4_XS is the smallest of the good 4-bit types and the fastest or within 4% of the fastest on every build; for speculative-decoding verification (2-8 tokens) on the Spark it is within a few percent of the fastest type as well. The Vulkan numbers come from Project 0o's own IQ4_XS shader, used on NVIDIA GPUs for single-token decode (the generic shader took 280 us on the P100 and 242 us on the Spark); AMD and Intel GPUs keep the generic shader.
+
 ## OpenAI-compatible API
 
 The server exposes the OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/embeddings`, the Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens`, plus `/completion`, `/health`, `/metrics`, and the web UI. Anthropic clients (for example Claude Code with `ANTHROPIC_BASE_URL` pointed at the server) and OpenAI clients can use the same server at once. No particular model alias is required by Project 0o; clients can use `0o` as the model name.
@@ -167,6 +225,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 For OpenAI-compatible clients, set the base URL to `http://HOST:8080/v1`. Reasoning is returned through the API's reasoning fields rather than requiring clients to parse `<think>` tags. Laguna models use bundled official chat templates automatically.
+
+Reasoning effort can be chosen per request for models whose chat template has a `reasoning_effort` setting (for example Qwen3.8 and Inkling 2): the OpenAI `reasoning_effort` field and the Anthropic `output_config.effort` field (what Claude Code's `/effort` command and `--effort` option send) both work. The level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is mapped to the closest level the model's template knows: Qwen3.8 has `low`, `medium` and `xhigh` (`high` and `max` select `xhigh`), Inkling 2 has all of them. Lower effort means shorter reasoning and faster answers; models without the setting ignore it. An explicit `chat_template_kwargs.reasoning_effort` in the request takes precedence, and a request's effort overrides a `reasoning_effort` set with `--chat-template-kwargs`.
+
+`--reasoning-loop-prevention` guards against a reasoning model getting stuck repeating itself (for example the same sentence over and over with one word changed, which can happen at high reasoning effort on long problems). While the model reasons, the server watches for a 20-token sequence that repeats 16 times within 2,048 tokens. The first time, it adds a short note to the reasoning telling the model it is going in circles and should move on; reasoning then continues normally. If the model loops again, the reasoning is ended and the model writes its final answer from what it has worked out. Only the reasoning is watched, never the answer, and the thresholds were set from recorded reasoning traces so that lists, tables, and repeated code drafts do not trigger it. It can also be set per request with `"reasoning_loop_prevention": true` or `false`, and the server log shows a warning each time it acts.
 
 Streaming requests work behind reverse proxies with idle timeouts (Cloudflare, nginx): if the first token takes longer than 3 seconds, because of a long prompt or a wait for a free slot, the server sends the response headers and an SSE comment (`:`) right away, and repeats the comment every `--sse-ping-interval` seconds (default 30) while nothing else is sent. SSE clients ignore these comments. Errors that occur after the stream has opened arrive as SSE error events.
 
@@ -202,8 +264,7 @@ Use `--specdec` to select a draft GGUF:
   --specdec Bonsai-2-27B-DFlash2-Q8_0.gguf \
   -ngl 999 \
   -fa on \
-  --pp-opt \
-  --spec-draft-n-max 7
+  --pp-opt
 ```
 
 Project 0o lowercases the draft filename for detection. If it contains `dflash2`, `--specdec` automatically selects `--spec-type draft-dflash`; no separate type flag is needed. An explicit `--spec-type` always wins:
@@ -227,14 +288,14 @@ Inkling's relative-position attention bias runs inside Flash Attention on CUDA a
 llama-quantize --allow-requantize --tensor-type ffn_down_exps=iq4_nl \
   --tensor-type "loop_.*_ctrl_.*=q8_0" Inkling-2-Mini-Q8_0.gguf Inkling-2-Mini-Q4_K_M-0o.gguf Q4_K_M
 
-./0o-engine-spark -m Inkling-2-Mini-Q4_K_M-0o.gguf -ngl 999 -c 1048576 -np 4 --custom-Q4-kernels
+./0o-engine-spark -m Inkling-2-Mini-Q4_K_M-0o.gguf -ngl 999 -c 1048576 -np 4
 ```
 
 The expert down projections (1152 wide) cannot use Q4_K, so plain Q4_K_M stores them as Q8_0; IQ4_NL makes the file 15% smaller and decode about 7% faster. Chat output uses Inkling's own parser: reasoning goes to `reasoning_content`, and tool calls are supported.
 
 Useful tuning:
 
-- `--spec-draft-n-max N`: maximum drafted tokens per verification step. Try `7` for single-stream or low-concurrency DFlash2 workloads; `3` is a conservative starting point for busy servers.
+- `--spec-draft-n-max N`: maximum drafted tokens per verification step. DFlash drafts default to 7 (at most the draft's trained block size minus one) while one request is generating and 5 while several are; other draft types default to 3. Setting the flag fixes the length for every case.
 - `--spec-draft-n-min N`: minimum draft length.
 - `-fa on`: recommended for DFlash2 on Spark and important for hybrid models whose automatic detection can be conservative.
 - `--spec-draft-model` and `-md` remain available as the standard equivalents of `--specdec`.
@@ -243,18 +304,26 @@ The first token is generated normally; DFlash prompt injection and subsequent
 speculative steps begin afterward. This keeps startup behavior correct while
 hiding part of the draft setup cost.
 
-For Bonsai 2.5 Q2_0 on P100:
+The draft only proposes tokens; every token is checked by the target model, so a smaller draft changes speed, not output. A Q4_0 copy of a Q8_0 DFlash2 draft is usually faster:
 
 ```bash
-./0o-engine-p100 \
-  -m Ternary-Bonsai-2.5-27B-Q2_0.gguf \
-  --specdec Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  -ngl 999 --pp-opt -c 8192 -np 1 --min-p 0 \
-  --host 0.0.0.0 --port 446
+llama-quantize --allow-requantize Qwen3.8-27B-DFlash2-Q8_0.gguf Qwen3.8-27B-DFlash2-Q4_0.gguf Q4_0
 ```
 
-On P100, the configuration above measured 15.4 t/s decode and 172 t/s prefill
-on a 2.5k-token prompt.
+Qwen3.8-27B (Q4_K/IQ4_XS-only file) with its DFlash2 draft on the DGX Spark, temperature 0, one request:
+
+| Setup | Short prompts | Coding tasks (~3k-token prompts) | 42k-token prompt |
+| --- | --- | --- | --- |
+| No draft | 13.9 t/s | 13.9 t/s | 12.2 t/s |
+| Q8_0 draft, 3 tokens per step, before 1.31.0 | 29.9 t/s | 27.3 t/s (one task) | - |
+| Q8_0 draft, 5 tokens per step, before 1.31.0 | 33.5 t/s | 36.8 t/s | 21.9 t/s |
+| Q4_0 draft, 7 tokens per step (current default) | 36.7 t/s | 43.9 t/s | 28.8 t/s |
+
+Three concurrent requests: 79 t/s in total with the default (7 tokens per step gave 72).
+
+Verification batches of 2-8 tokens use dedicated CUDA paths: with the default `q8_0` KV cache, Flash Attention reads the cache directly instead of converting the whole cache to f16 on every step (about 3x faster attention at 40k+ tokens of context), IQ4_XS weights have their own multi-token kernel on Blackwell, and the DFlash2 candidate selection uses a top-k kernel instead of sorting the whole vocabulary.
+
+Speculative decoding needs a GPU on which checking several tokens costs about as much as one. The DGX Spark is such a GPU; the Tesla P100 is not (it has no hardware integer dot product), so run models there without a draft (see [Ternary Bonsai 2.5](#ternary-bonsai-25-and-ptq1_0)).
 
 ## Prompt-processing optimization
 
@@ -281,28 +350,44 @@ Includes `--pp-opt` and changes both KV-cache sides from the default `q8_0` to `
 ./0o-engine-spark -m model.gguf -ngl 999 -fa on --pp-opt-4bit
 ```
 
-This reduces KV memory and decode bandwidth but can reduce output quality. Validate it on your model and workload. Explicit `-ctk` and `-ctv` selections override the 4-bit defaults.
+This reduces KV memory and decode bandwidth but can reduce output quality. Validate it on your model and workload. Explicit `-ctk` and `-ctv` selections override the 4-bit defaults. A 4-bit K cache can break models whose keys have large outliers (see the measurements under `--memory-saver-4bit`); `--memory-saver-4bit` is the safer way to save memory.
 
-## Experimental custom Q4 kernels
+## Custom 4-bit decode kernels
 
-`--custom-Q4-kernels` enables Project 0o's experimental CUDA kernels for Q4_K single-token decode: the Q4_K tensors of Q4_K_M models, fused gate/up matrix-vector products, and MoE expert matrix multiplication. Q6_K and other tensor types, prefill, multi-token batches (including speculative-decoding verification), and non-CUDA backends keep their default implementations.
+Project 0o has its own CUDA kernels for single-token decode of 4-bit weights (Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, MXFP4 and NVFP4) and of Q5_K and Q6_K: plain matrix-vector products, fused gate/up products, and MoE expert matrix multiplication. They use the same integer arithmetic as the default kernels and differ only in the order floating-point partial sums are added, so greedy output can occasionally pick a different token.
 
-```bash
-./0o-engine-spark -m model-Q4_K_M.gguf -ngl 999 --custom-Q4-kernels
-```
+They are used automatically, per GPU generation, only for the types where they measured faster than the default kernels on that hardware; everything else keeps the default kernels:
 
-The flag is off by default; unsupported shapes automatically fall back to the default kernels. The floating-point summation order differs from the default kernels, so greedy output can pick different tokens. Decode speed, default -> custom (prefill was unchanged in every case):
+| GPU generation | Custom kernels used for |
+| --- | --- |
+| Pascal (e.g. Tesla P100) | Q4_K, MXFP4, IQ4_XS, NVFP4 |
+| Blackwell (e.g. DGX Spark) | Q4_K, Q4_0, Q6_K |
+| others | none (not measured yet) |
+
+`--custom-Q4-kernels` uses them for every supported type on any NVIDIA GPU (for testing), `--no-custom-Q4-kernels` never uses them. Prefill and non-CUDA backends always use the default implementations.
+
+On Vulkan, NVIDIA GPUs use Project 0o's own IQ4_XS shader for single-token decode (Tesla P100 1.8x and DGX Spark 1.15x faster than the generic shader; `GGML_VK_IQ4XS_0O=0` turns it off, `=1` forces it on other GPUs).
+
+Batches of 2-8 tokens (speculative-decoding verification) have separate kernels for Q4_K and IQ4_XS. On Blackwell IQ4_XS uses them automatically (27B-model matrices 3-17% faster than the default); Q4_K keeps the default, which measured faster. `GGML_CUDA_CUSTOM_NC_KERNELS=1` forces them for both types, `=0` disables them, and `--no-custom-Q4-kernels` turns them off too.
+
+Decode speed, default -> custom kernels:
 
 | GPU | Model | Decode t/s |
 | --- | --- | --- |
-| Tesla P100 | Qwen3.5-4B Q4_K_M | 54.6 -> 60.4 (+10.7%) |
+| Tesla P100 | Qwen3.5-4B MXFP4 | 55.9 -> 63.8 (+14%) |
+| Tesla P100 | Llama-3.1-8B MXFP4 | 42.7 -> 51.9 (+22%) |
+| Tesla P100 | Qwen3.5-4B IQ4_XS | 55.3 -> 62.6 (+13%) |
+| Tesla P100 | Llama-3.1-8B IQ4_XS | 45.4 -> 53.2 (+17%) |
+| Tesla P100 | Qwen3.5-4B Q4_K_M | 51.9 -> 56.7 (+9%) |
+| Tesla P100 | Llama-3.1-8B Q4_K_M | 39.3 -> 48.5 (+23%) |
+| Tesla P100 | Qwen3.5-4B NVFP4 | 54.6 -> 57.5 (+5%) |
+| Tesla P100 | Llama-3.1-8B NVFP4 | 43.2 -> 47.4 (+10%) |
 | DGX Spark | Ornith 1.5 35B MoE Q4_K_M | 79.9 -> 82.1 (+2.7%) |
 | DGX Spark | Inkling 2 Mini Q4_K_M (MoE) | 39.5 -> 40.1 (+1.5%) |
 | DGX Spark | Qwen3.8-27B UD-Q4_K_M | 12.7 -> 12.8 (+0.7%) |
-| DGX Spark | Qwen3.5-4B Q4_K_M | 62.9 -> 63.0 (+0.2%) |
-| DGX Spark | Qwen3.8-27B + DFlash2 draft | 27.0 -> 26.9 (unchanged) |
+| DGX Spark | Qwen3.8-27B UD-Q4_K_M, + Q6_K kernel | 12.76 -> 12.87 (+0.9%) |
 
-The gain depends on how much of the model is Q4_K: Qwen3.5-4B Q4_K_M is about half Q8_0, and Qwen3.8-27B UD-Q4_K_M is only a quarter Q4_K. It is largest on the P100. Speculative decoding verifies several tokens per step and does not use these kernels.
+On the DGX Spark the Q4_0 kernel is 7.6% faster per call on a 4096x14336 matrix, and the Q6_K kernel 11-14% on 27B-model matrices (output head 248320x5120: 5.17 -> 4.64 ms). The Q5_K kernel is 6-15% faster on the same matrices in isolation but not faster inside a model, so it is only used with `--custom-Q4-kernels`. The gain depends on how much of a model uses the type: Qwen3.8-27B UD-Q4_K_M, for example, is only about a quarter Q4_K.
 
 ## KV cache defaults
 
@@ -312,7 +397,32 @@ Project 0o defaults both K and V caches to `q8_0`; no flag is required. Override
 ./0o-engine-vulkan -m model.gguf -ngl 999 -ctk q8_0 -ctv q8_0
 ```
 
-Use `--pp-opt-4bit` for the simpler 4-bit configuration.
+Use `--memory-saver-4bit` to save memory, or `--pp-opt-4bit` for the simpler 4-bit configuration.
+
+### `--memory-saver-4bit`
+
+Uses less memory without slowing decode:
+
+- the V cache is stored as `q4_0`; the K cache stays `q8_0`,
+- at most 8 context checkpoints per slot instead of 32 (hybrid models such as Qwen3.5/3.8 save their recurrent state in each checkpoint, about 150 MB for a 27B model),
+- a 2048 MiB RAM prompt cache instead of 8192 MiB.
+
+```bash
+./0o-engine-spark -m model.gguf -ngl 999 -fa on --memory-saver-4bit
+```
+
+Each of the three only applies when the matching option (`-ctv`, `--ctx-checkpoints`, `--cache-ram`) was not given. The KV cache is about 24% smaller. Fewer checkpoints and a smaller RAM cache mean long conversations are re-read from an older point more often (more prefill, never slower decode); with `--cache-disk`, entries that leave the RAM cache move to disk.
+
+K stays at 8 bits because a 4-bit K cache breaks some models. KL divergence against an f16 cache (wikitext-2, 20 x 2048 tokens; lower is better):
+
+| KV cache (K / V) | qwen3-0.6B (all attention layers) | Qwen3.5-4B (hybrid) |
+| --- | --- | --- |
+| f16, different batch size (noise floor) | 0.0014 | 0.0046 |
+| q8_0 / q8_0 (default) | 0.0026 | 0.0033 |
+| q8_0 / q4_0 (`--memory-saver-4bit`) | 0.0105 (PPL +0.2%) | 0.0057 |
+| q4_0 / q4_0 (`--pp-opt-4bit`) | 1.35 (PPL 17.3 -> 50.4) | 0.0114 |
+
+With CUDA, attention reads the q4_0 V cache directly in both single-token decode and speculative verification; on the DGX Spark that attention is about 10% faster than with a q8_0 V cache.
 
 ## Ternary Bonsai 2.5 and PTQ1_0
 
@@ -351,7 +461,7 @@ Measured decode / prompt-processing speed without speculative decoding:
 | Tesla P100 16 GB | `0o-engine-vulkan` | 10.5 t/s | 85 t/s |
 | DGX Spark | `0o-engine-spark` | 33 t/s | 842 t/s |
 
-On the P100 a DFlash2 draft makes PTQ1_0 slower (about 12 t/s with Q4_K_M, Q8_0, or BF16 drafts): verifying four tokens costs about twice one token and the drafts are accepted about 43% of the time. A draft can still be enabled with `--specdec`; add `-b 512 -ub 512` so the draft's compute buffers fit next to the model.
+On the P100, run Bonsai without a draft. A DFlash2 draft makes it about three times slower (7.6 t/s with the Q4_0 draft and 7 draft tokens, 22.5 t/s without). The P100 has no hardware integer dot product, so its quantized matrix products are limited by arithmetic, not memory bandwidth: checking 8 drafted tokens costs 8.4 times one token (2 tokens already cost 2.4 times), while on the DGX Spark 8 tokens cost about the same as one. Speculative decoding only pays off on GPUs where verification is close to free. This applies to other quantized models on Pascal GPUs too.
 
 Only 16 of the 64 layers keep a KV cache, so context is cheap: about 1.2 GB per 32k tokens with the default q8_0 cache. On a 16 GB P100 (peak memory after a request, `-b 512 -ub 512`): no draft 6.3 GB at 8k and 10.9 GB at 128k, so 128k is comfortable and about 192k fits; with a Q4_K_M draft 13.2 GB at 128k; with a Q8_0 draft 14.1 GB at 128k; with a BF16 draft 13.1 GB at 64k. The model's maximum context is 262144.
 

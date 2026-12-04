@@ -301,6 +301,7 @@ struct server_chat_params {
     std::string reasoning_budget_message;
     std::string media_path;
     bool force_pure_content = false;
+    bool reasoning_loop_prevention = false; // 0o: --reasoning-loop-prevention default for chat requests
 };
 
 // used by /completions endpoint

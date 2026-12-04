@@ -314,8 +314,16 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         auto * mem_tgt = llama_get_memory(ctx_tgt);
         const llama_pos frontier = mem_tgt ? llama_memory_seq_pos_max(mem_tgt, seq_id) : INT32_MAX;
 
+        // 0o: rows at or below the draft cache's last position are already there (restored prompt cache)
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos dft_max = mem_dft ? llama_memory_seq_pos_max(mem_dft, seq_id) : -1;
+        int32_t n_skip = 0;
+        while (n_skip < (int32_t) poss.size() && poss[n_skip] <= dft_max) {
+            n_skip++;
+        }
+
         // pending positions are ascending per sequence
-        int32_t n_eligible = 0;
+        int32_t n_eligible = n_skip;
         while (n_eligible < (int32_t) poss.size() && poss[n_eligible] <= frontier) {
             n_eligible++;
         }
@@ -323,7 +331,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
         int ret = 0;
-        for (int32_t offset = 0; offset < n_eligible; offset += n_ubatch) {
+        for (int32_t offset = n_skip; offset < n_eligible; offset += n_ubatch) {
             const int32_t n_chunk = std::min(n_ubatch, n_eligible - offset);
 
             common_batch_clear(batch_flush);
@@ -339,6 +347,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         }
 
         if (ret != 0) {
+            // 0o: drop the rows so one bad flush cannot fail every later request of this sequence
+            toks.clear();
+            poss.clear();
             return false;
         }
 
@@ -411,9 +422,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 continue;
             }
 
-            // position rewind: the sequence restarted (new prompt, re-eval
-            // after a rollback, preemption) - drop stale pending rows
-            if (batch.pos[i_batch_beg[seq_id]] <= pend_max[seq_id]) {
+            // position rewind or jump: the sequence restarted (new prompt, re-eval after a rollback,
+            // preemption) or continues from a restored prompt cache - drop stale pending rows.
+            // 0o: a jump forward happens when a request is cancelled during prefill and the next one
+            // restores a longer cached prompt; its leftover rows then lie behind the restored draft cache
+            if (pend_max[seq_id] >= 0 && batch.pos[i_batch_beg[seq_id]] != pend_max[seq_id] + 1) {
                 pend_toks[seq_id].clear();
                 pend_pos[seq_id].clear();
                 pend_max[seq_id] = -1;
@@ -1236,15 +1249,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * mem_tgt = llama_get_memory(ctx_tgt);
         const llama_pos frontier = mem_tgt ? llama_memory_seq_pos_max(mem_tgt, seq_id) : INT32_MAX;
 
+        // 0o: rows at or below the draft cache's last position are already there (restored prompt cache)
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos dft_max = mem_dft ? llama_memory_seq_pos_max(mem_dft, seq_id) : -1;
+        int32_t n_skip = 0;
+        while (n_skip < (int32_t) poss.size() && poss[n_skip] <= dft_max) {
+            n_skip++;
+        }
+
         // pending positions are ascending per sequence
-        int32_t n_eligible = 0;
+        int32_t n_eligible = n_skip;
         while (n_eligible < (int32_t) poss.size() && poss[n_eligible] <= frontier) {
             n_eligible++;
         }
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
-        for (int32_t offset = 0; offset < n_eligible; offset += n_ubatch) {
+        // 0o: drop the rows on failure so one bad flush cannot fail every later request of this sequence
+        auto fail = [&]() {
+            feats.clear();
+            poss.clear();
+            return false;
+        };
+
+        for (int32_t offset = n_skip; offset < n_eligible; offset += n_ubatch) {
             const int32_t n_chunk = std::min(n_ubatch, n_eligible - offset);
 
             // fuse the stashed target features through the DFlash encoder
@@ -1273,7 +1301,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (rc != 0) {
                 LOG_ERR("%s: llama_encode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                         __func__, rc, (int) n_chunk, (int) offset);
-                return false;
+                return fail();
             }
 
             const float * inp_g = llama_get_embeddings_nextn(ctx_dft);
@@ -1299,7 +1327,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (rc != 0) {
                 LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                         __func__, rc, (int) n_chunk, (int) offset);
-                return false;
+                return fail();
             }
         }
 
@@ -1346,9 +1374,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
-            // position rewind: the sequence restarted (new prompt, re-eval
-            // after a rollback, preemption) - drop stale pending rows
-            if (batch_in.pos[i_batch_beg[seq_id]] <= pend_max[seq_id]) {
+            // position rewind or jump: the sequence restarted (new prompt, re-eval after a rollback,
+            // preemption) or continues from a restored prompt cache - drop stale pending rows.
+            // 0o: a jump forward happens when a request is cancelled during prefill and the next one
+            // restores a longer cached prompt; its leftover rows then lie behind the restored draft cache
+            if (pend_max[seq_id] >= 0 && batch_in.pos[i_batch_beg[seq_id]] != pend_max[seq_id] + 1) {
                 pend_feats[seq_id].clear();
                 pend_pos[seq_id].clear();
                 pend_max[seq_id] = -1;
@@ -1407,11 +1437,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // per-seq limit (a seq near the end of its generation/context drafts
         // less; it stops next round and the rest recover full depth)
         int32_t n_draft = params.n_max;
+        int32_t n_drafting = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             const auto & dp = dparams[seq_id];
             if (dp.drafting && dp.n_max > 0) {
                 n_draft = std::min(n_draft, dp.n_max);
             }
+            n_drafting += dp.drafting ? 1 : 0;
+        }
+        // 0o: with several sequences in flight the verification batch is n_seq*(n_draft + 1) tokens and leaves
+        // the small-batch kernels; longer drafts then cost more than they gain (Qwen3.8-27B + DFlash2, 3 requests:
+        // 5 tokens 79.5 t/s, 7 tokens 71.9 t/s; 1 request: 7 tokens +2..5% over 5)
+        if (n_drafting > 1 && !params.n_max_set) {
+            n_draft = std::min(n_draft, 5);
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {

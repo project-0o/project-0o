@@ -48,6 +48,8 @@ add_library(${TARGET}
     hf-gguf.h
     bonsai-quant.cpp
     bonsai-quant.h
+    oo-quant.cpp
+    oo-quant.h
     "${OO_HF_GGUF_EMBEDDED_CPP}"
     server-http.cpp
     server-http.h

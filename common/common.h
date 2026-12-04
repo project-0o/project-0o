@@ -292,6 +292,7 @@ struct common_params_sampling {
     std::vector<llama_token> reasoning_budget_forced;          // forced sequence (message + end tag)
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
     bool                     reasoning_control = false;        // create the budget sampler on demand so reasoning can be ended at runtime
+    bool                     reasoning_loop_prevention = false; // 0o: detect repetition loops in the reasoning, nudge once, then end it
 
     bool backend_sampling = false;
 
@@ -329,6 +330,7 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool    n_max_set = false; // 0o: n_max given explicitly (DFlash drafts otherwise use 7, or 5 with several sequences drafting)
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -595,13 +597,15 @@ struct common_params {
     std::string dense_lossy_file;   // 0o: dormant - dense FFN pruning is disconnected; never set
     bool pp_opt            = false; // 0o: prompt-processing (prefill) speed optimizations
     bool pp_opt_4bit       = false; // 0o: --pp-opt + 4-bit KV cache (q4_0 unless -ctk/-ctv)
-    bool custom_q4_kernels = false; // 0o: experimental custom CUDA Q4_K decode kernels
+    bool memory_saver_4bit = false; // 0o: q4_0 V cache, fewer checkpoints, smaller RAM prompt cache
+    int  custom_q4_kernels = -1;    // 0o: custom CUDA 4-bit decode kernels: -1 = per-GPU automatic, 1 = always, 0 = never
     bool scheduler         = false; // 0o: KV-pool admission + preemption + post-decode overlap (server)
     float prefill_share    = 0.5f;  // 0o: max share of GPU time for prompt processing while other slots generate (server, 1 = off)
     bool specdec_auto      = false; // 0o: infer the speculative type from the --specdec filename
     std::string hf_gguf;            // 0o: HF repository to convert to Q4_K_M and exit
     bool hf_gguf_8bit      = false; // 0o: --hf-gguf-8bit: convert to Q8_0 instead
     std::string bonsai_quant;       // 0o: GGUF to convert to PTQ1_0 and exit
+    std::string oo_quant;           // 0o: GGUF to requantize to <name>-0o.gguf and <name>-0o-max.gguf and exit
 
     bool single_turn       = false; // single turn chat conversation
 
