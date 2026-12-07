@@ -169,6 +169,7 @@ public:
     uint32_t get_n_rs() const;
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
+    bool     get_rs_in_place() const;
     uint32_t get_size() const;
 
     ggml_tensor * get_r_l(int32_t il) const;

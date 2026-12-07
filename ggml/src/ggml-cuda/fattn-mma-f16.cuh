@@ -454,32 +454,69 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
 template<int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_q8_0_load_tile(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int e0, const int D2,
-        const int64_t stride_bytes, const int i_sup) {
+        const int64_t stride_bytes, const int i_sup, const int * const __restrict__ cells = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = nwarps*warp_size;
-    const int chunks_per_row = D2/4; // 8 values = 4 half2 = 16 bytes of tile per chunk
     const int tid = threadIdx.y*warp_size + threadIdx.x;
+    if (e0 % 16 != 0) {
+        const int chunks_per_row = D2/4;
+        for (int idx = tid; idx < nbatch_fa*chunks_per_row; idx += nthreads) {
+            const int i = idx / chunks_per_row;
+            const int k = idx - i*chunks_per_row;
+            __align__(16) half2 h[4];
+            const int row = cells ? cells[i] : i;
+            if ((!oob_check || i < i_sup) && row >= 0) {
+                const int e = e0 + 8*k;
+                const char * b = KV + row*stride_bytes + (e/QK8_0)*sizeof(block_q8_0);
+                const half2 d2 = __half2half2(*(const half *) b);
+                const uint16_t * q16 = (const uint16_t *) (b + sizeof(half) + e % QK8_0);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint16_t w = q16[j];
+                    h[j] = __hmul2(make_half2(__int2half_rn((int8_t) (w & 0xFF)), __int2half_rn((int8_t) (w >> 8))), d2);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    h[j] = make_half2(0.0f, 0.0f);
+                }
+            }
+            ggml_cuda_memcpy_1<16>(tile_KV + i*stride_tile + k*4, h);
+        }
+        return;
+    }
+
+    const int chunks_per_row = D2/8; // 16 values = 8 half2 = 32 bytes of tile per chunk
     for (int idx = tid; idx < nbatch_fa*chunks_per_row; idx += nthreads) {
         const int i = idx / chunks_per_row;
         const int k = idx - i*chunks_per_row;
-        __align__(16) half2 h[4];
-        if (!oob_check || i < i_sup) {
-            const int e = e0 + 8*k;
-            const char * b = KV + i*stride_bytes + (e/QK8_0)*sizeof(block_q8_0);
+        __align__(16) half2 h[8];
+        // 0o: with a cell list (sparse attention) row i is cell cells[i], -1 = padding
+        const int row = cells ? cells[i] : i;
+        if ((!oob_check || i < i_sup) && row >= 0) {
+            const int e = e0 + 16*k;
+            const char * b = KV + row*stride_bytes + (e/QK8_0)*sizeof(block_q8_0);
             const half2 d2 = __half2half2(*(const half *) b);
-            const uint16_t * q16 = (const uint16_t *) (b + sizeof(half) + e % QK8_0);
+            const uint32_t * q32 = (const uint32_t *) (b + sizeof(half) + e % QK8_0);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint16_t w = q16[j];
-                h[j] = __hmul2(make_half2(__int2half_rn((int8_t) (w & 0xFF)), __int2half_rn((int8_t) (w >> 8))), d2);
+                const uintptr_t addr = (uintptr_t) (q32 + j);
+                const uint32_t * aligned = (const uint32_t *) (addr & ~uintptr_t(3));
+                uint32_t w = __ldg(aligned);
+                if ((addr & 3) != 0) {
+                    w = __funnelshift_r(w, __ldg(aligned + 1), 16);
+                }
+                h[2*j + 0] = __hmul2(make_half2(__int2half_rn((int8_t) (w & 0xFF)), __int2half_rn((int8_t) ((w >> 8) & 0xFF))), d2);
+                h[2*j + 1] = __hmul2(make_half2(__int2half_rn((int8_t) ((w >> 16) & 0xFF)), __int2half_rn((int8_t) (w >> 24))), d2);
             }
         } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 h[j] = make_half2(0.0f, 0.0f);
             }
         }
-        ggml_cuda_memcpy_1<16>(tile_KV + i*stride_tile + k*4, h);
+        ggml_cuda_memcpy_1<16>(tile_KV + i*stride_tile + k*8 + 0, h + 0);
+        ggml_cuda_memcpy_1<16>(tile_KV + i*stride_tile + k*8 + 4, h + 4);
     }
 }
 
@@ -488,7 +525,7 @@ static __device__ __forceinline__ void flash_attn_ext_q8_0_load_tile(
 template<int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_q4_0_load_tile(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int e0, const int D2,
-        const int64_t stride_bytes, const int i_sup) {
+        const int64_t stride_bytes, const int i_sup, const int * const __restrict__ cells = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = nwarps*warp_size;
     const int chunks_per_row = D2/4;
@@ -497,10 +534,11 @@ static __device__ __forceinline__ void flash_attn_ext_q4_0_load_tile(
         const int i = idx / chunks_per_row;
         const int k = idx - i*chunks_per_row;
         __align__(16) half2 h[4];
-        if (!oob_check || i < i_sup) {
+        const int row = cells ? cells[i] : i;
+        if ((!oob_check || i < i_sup) && row >= 0) {
             const int e = e0 + 8*k;
             const int o = e % QK4_0;
-            const char * b = KV + i*stride_bytes + (e/QK4_0)*sizeof(block_q4_0);
+            const char * b = KV + row*stride_bytes + (e/QK4_0)*sizeof(block_q4_0);
             const float d = __half2float(*(const half *) b);
             const uint16_t * q16 = (const uint16_t *) (b + sizeof(half) + (o % 16));
             const int shift = o < 16 ? 0 : 4;
@@ -648,6 +686,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : nbatch_V2 + 4;
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
+    // 0o: sparse attention: the cells of this tile's compacted columns (q8_0 loaders only)
+    const int * sidx = kv_q8 && rb.sidx ? rb.sidx + int64_t(jt)*rb.s_sidx_tile + k_VKQ_0 : nullptr;
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
@@ -684,8 +724,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             constexpr bool use_cp_async = nstages == 1;
             if constexpr (kv_q8) {
                 flash_attn_ext_q8_0_load_tile<stride_tile_K, nwarps, nbatch_fa, oob_check>
-                    ((const char *) K_h2 + int64_t(k_VKQ_0)*stride_K*sizeof(half2), tile_K, 2*k0_start, k0_diff,
-                     int64_t(stride_K)*sizeof(half2), k_VKQ_sup);
+                    ((const char *) K_h2 + (sidx ? 0 : int64_t(k_VKQ_0)*stride_K*sizeof(half2)), tile_K, 2*k0_start, k0_diff,
+                     int64_t(stride_K)*sizeof(half2), k_VKQ_sup, sidx);
             } else {
                 flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
                     (K_h2 + int64_t(k_VKQ_0)*stride_K + k0_start, tile_K, k0_diff, stride_K, k_VKQ_sup);
@@ -1058,12 +1098,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 constexpr bool use_cp_async = nstages == 1;
                 if constexpr (kv_q8 && v_q4) {
                     flash_attn_ext_q4_0_load_tile<stride_tile_V, nwarps, nbatch_fa, oob_check>
-                        ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V*sizeof(half2), tile_V, i0_start, i0_diff/2,
-                         int64_t(stride_V)*sizeof(half2), k_VKQ_sup);
+                        ((const char *) V_h2 + (sidx ? 0 : int64_t(k_VKQ_0)*stride_V*sizeof(half2)), tile_V, i0_start, i0_diff/2,
+                         int64_t(stride_V)*sizeof(half2), k_VKQ_sup, sidx);
                 } else if constexpr (kv_q8) {
                     flash_attn_ext_q8_0_load_tile<stride_tile_V, nwarps, nbatch_fa, oob_check>
-                        ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V*sizeof(half2), tile_V, i0_start, i0_diff/2,
-                         int64_t(stride_V)*sizeof(half2), k_VKQ_sup);
+                        ((const char *) V_h2 + (sidx ? 0 : int64_t(k_VKQ_0)*stride_V*sizeof(half2)), tile_V, i0_start, i0_diff/2,
+                         int64_t(stride_V)*sizeof(half2), k_VKQ_sup, sidx);
                 } else {
                     flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check>
                         (V_h2 + int64_t(k_VKQ_0)*stride_V + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_sup);
@@ -2074,7 +2114,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
     launch_fattn<DV, ncols1, ncols2>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, !kv_q8, !kv_q8, true, warp_size_host);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, !kv_q8, !kv_q8, true, warp_size_host, kv_q8);
 }
 
 

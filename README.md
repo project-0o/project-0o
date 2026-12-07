@@ -293,6 +293,12 @@ llama-quantize --allow-requantize --tensor-type ffn_down_exps=iq4_nl \
 
 The expert down projections (1152 wide) cannot use Q4_K, so plain Q4_K_M stores them as Q8_0; IQ4_NL makes the file 15% smaller and decode about 7% faster. Chat output uses Inkling's own parser: reasoning goes to `reasoning_content`, and tool calls are supported.
 
+Qwen4-35B-A3B GGUFs (`qwen4exp`) from the current llama.cpp converter, for example `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`, load directly; split files load from their first part. The model's sparse attention runs as in the reference: each token attends to the 512 highest-scoring blocks of 4 earlier tokens plus its own unfinished block. On CUDA the selected cells are read straight from the `q8_0` cache, block keys are pooled once and kept in the cache, and the hyper-connection mixing runs as fused kernels, so decoding stays fast at long context. The multi-token-prediction block is supported on CUDA with `--spec-type draft-mtp --spec-draft-n-max 2`; use it when it is faster for your workload. DGX Spark, UD-Q4_K_M, one request: about 55 t/s decode on a short prompt, 51 t/s at 23k tokens of context and 49 t/s at 68k; prefill about 2,200 t/s at 23k. Recommended setup, four requests with 163k context each (`xhigh` is the strongest reasoning level):
+
+```bash
+./0o-engine-spark -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -ngl 999 -fa on -c 655360 -np 4
+```
+
 Useful tuning:
 
 - `--spec-draft-n-max N`: maximum drafted tokens per verification step. DFlash drafts default to 7 (at most the draft's trained block size minus one) while one request is generating and 5 while several are; other draft types default to 3. Setting the flag fixes the length for every case.
@@ -625,3 +631,148 @@ packaging/build.sh stage VERSION
 ```
 
 Packages are written under `OO_STAGE_DIR/VERSION/` (default `stage/VERSION/` next to the checkout) with dots removed from binary suffixes. There is no specialized PRO 6000 build; use `0o-engine-vulkan` on that GPU.
+
+## Efficiency comparisons
+
+Quick single-sample measurements. Decode used 128 generated tokens; the four-request column is aggregate throughput. Prefill used uncached raw prompts and one generated token. The initial runs used 2,041 and 20,001 prompt tokens with wall-clock timing. The follow-up 0o/mainline prefill runs, and the follow-up Qwen3.8 decode, used exactly 2,000 and 20,000 prompt tokens with engine-reported timings. All engines used temperature 0. Other processes were running on the test machines, so treat small differences as indicative rather than statistical. `llama.cpp mainline` means commit `76f46ad29d61fd8c1401e8221842934bf62a6064`. 0o was version 1.35.0 in the initial runs and 1.36.0 in the follow-up runs. vLLM was 0.34.0 with vllm-gguf-plugin 0.0.5; SGLang was 1.0.0.
+
+Commands below show the arguments used; `HOST`, the port and the model paths are placeholders. All GGUF comparisons used the same model file per model, except Bonsai (PTQ1_0 for 0o, Q2_0 for mainline). 0o used `--pp-opt` on Spark and `--pp-opt-4bit` on P100. vLLM and SGLang required temporary Qwen3.5 GGUF naming/loader compatibility fixes and dequantized token embeddings; the remaining linear weights stayed Q4_K_M. The workloads were text-only. On the P100 only about 5 GB of VRAM was available: 4B ran fully on GPU with separate decode/prefill launches, while 9B used 24 of 32 layers on GPU in both engines. Mainline used its Vulkan backend on the P100; 0o used CUDA.
+
+### DGX Spark: Qwen3.5-4B Q4_K_M (ggml-org/Qwen3.5-4B-GGUF)
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 60.0 | 211.0 | 3940.1 | 3732.1 |
+| llama.cpp mainline | 63.4 | 198.3 | 3785.0 | 3440.3 |
+| vLLM | 48.5 | 162.0 | 488.1 | 478.0 |
+
+Commands used:
+
+```bash
+# 0o
+./0o-engine-spark -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 81920 -np 4 --pp-opt --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline
+llama-server -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 81920 -np 4 -b 4096 -ub 4096 -ctk q8_0 -ctv q8_0 --host HOST --port 8080
+# vLLM
+vllm serve models/Qwen3.5-4B-Q4_K_M.gguf --tokenizer Qwen/Qwen3.5-4B --hf-config-path Qwen/Qwen3.5-4B --max-model-len 20496 --max-num-seqs 4 --gpu-memory-utilization 0.12 --no-enable-prefix-caching --host HOST --port 8080
+```
+
+### DGX Spark: Qwen3.5-9B Q4_K_M (unsloth/Qwen3.5-9B-GGUF)
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 40.3 | 145.0 | 2728.9 | 2454.9 |
+| llama.cpp mainline | 38.3 | 127.6 | 2527.9 | 2341.0 |
+| vLLM | 32.2 | 72.6 | 243.7 | 242.3 |
+
+Commands used:
+
+```bash
+# 0o
+./0o-engine-spark -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 999 -fa on -c 81920 -np 4 --pp-opt --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline
+llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 999 -fa on -c 81920 -np 4 -b 4096 -ub 4096 -ctk q8_0 -ctv q8_0 --host HOST --port 8080
+# vLLM
+vllm serve models/Qwen3.5-9B-Q4_K_M.gguf --tokenizer Qwen/Qwen3.5-9B --hf-config-path Qwen/Qwen3.5-9B --max-model-len 20496 --max-num-seqs 4 --gpu-memory-utilization 0.16 --no-enable-prefix-caching --host HOST --port 8080
+```
+
+### Tesla P100: Qwen3.5-4B Q4_K_M, q4_0 K/V
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 64.5 | 120.2 | 1044.0 | 1010.2 |
+| llama.cpp mainline Vulkan | 7.4 | 18.5 | 61.8 | 41.2 |
+
+Commands used:
+
+```bash
+# 0o - decode
+./0o-engine-p100 -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 4 --pp-opt-4bit --host HOST --port 8080
+# 0o - prefill
+./0o-engine-p100 -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 --pp-opt-4bit --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline (Vulkan build) - decode
+llama-server -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 4 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
+# llama.cpp mainline (Vulkan build) - prefill
+llama-server -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
+```
+
+### Tesla P100: Qwen3.5-9B Q4_K_M, q4_0 K/V, 24/32 layers on GPU
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 12.2 | 28.2 | 390.5 | 376.8 |
+| llama.cpp mainline Vulkan | 6.3 | 14.9 | 36.5 | 28.1 |
+
+Commands used:
+
+```bash
+# 0o - decode
+./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 4 --pp-opt-4bit -b 512 -ub 512 --host HOST --port 8080
+# 0o - prefill
+./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 1 --pp-opt-4bit -b 512 -ub 512 --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline (Vulkan build) - decode
+llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 4 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
+# llama.cpp mainline (Vulkan build) - prefill
+llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 1 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
+```
+
+### DGX Spark: Ternary Bonsai 2.5 27B
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o - PTQ1_0 | 34.1 | n/a | 488.5 | 482.3 |
+| llama.cpp mainline - Q2_0 | 9.5 | n/a | 10.7 | 10.5 |
+
+Commands used:
+
+```bash
+# 0o - PTQ1_0
+./0o-engine-spark -m models/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf -ngl 999 -fa on -c 20480 -np 1 --pp-opt --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline - Q2_0 decode
+llama-cli -m models/Ternary-Bonsai-2.5-27B-Q2_0.gguf -ngl 999 -fa on -c 20480 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --temp 0 -st --skip-chat-parsing -n 128 -p 'Summarize the Titanic in detail.'
+# llama.cpp mainline - Q2_0 prefill 2k
+llama-cli -m models/Ternary-Bonsai-2.5-27B-Q2_0.gguf -ngl 999 -fa on -c 20480 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --temp 0 -st --skip-chat-parsing -n 1 -f prompt-2040.txt
+# llama.cpp mainline - Q2_0 prefill 20k
+llama-cli -m models/Ternary-Bonsai-2.5-27B-Q2_0.gguf -ngl 999 -fa on -c 20480 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --temp 0 -st --skip-chat-parsing -n 1 -f prompt-20000.txt
+```
+
+### DGX Spark: Qwen3.8-27B UD-Q4_K_M
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 13.0 | n/a | 916.9 | 786.1 |
+| llama.cpp mainline | 12.8 | n/a | 842.9 | 733.1 |
+| vLLM | 8.8 | n/a | 98.6 | 97.9 |
+| SGLang | 9.2 | n/a | 98.9 | 100.1 |
+
+Commands used:
+
+```bash
+# 0o
+./0o-engine-spark -m models/Qwen3.8-27B-UD-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 --pp-opt --prefill-share 1 --host HOST --port 8080
+# llama.cpp mainline
+llama-server -m models/Qwen3.8-27B-UD-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -b 4096 -ub 4096 -ctk q8_0 -ctv q8_0 --host HOST --port 8080
+# vLLM
+vllm serve models/Qwen3.8-27B-UD-Q4_K_M.gguf --tokenizer Qwen/Qwen3.8-27B --hf-config-path Qwen/Qwen3.8-27B --max-model-len 20496 --max-num-seqs 1 --gpu-memory-utilization 0.29 --enforce-eager --no-enable-prefix-caching --host HOST --port 8080
+# SGLang
+python3 -m sglang.launch_server --model-path models/Qwen3.8-27B-UD-Q4_K_M.gguf --tokenizer-path Qwen/Qwen3.8-27B --load-format gguf --quantization gguf --context-length 20496 --max-running-requests 1 --max-total-tokens 20496 --mem-fraction-static 0.60 --disable-radix-cache --disable-decode-cuda-graph --disable-prefill-cuda-graph --attention-backend triton --linear-attn-backend triton --linear-attn-prefill-backend triton --linear-attn-decode-backend triton --host HOST --port 8080
+```
+
+### Relative 0o throughput
+
+Percentage difference is `100 x (0o throughput / comparison-engine throughput - 1)`, using the same decode/prefill categories as the tables above. Positive means 0o is faster; negative means 0o is slower.
+
+| Model and hardware | Compared with | Decode, 1 request | Decode, 4 requests | Prefill 2k | Prefill 20k |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Spark Qwen3.5-4B | mainline | -5.4% | +6.4% | +4.1% | +8.5% |
+| Spark Qwen3.5-4B | vLLM | +23.7% | +30.2% | +707.2% | +680.8% |
+| Spark Qwen3.5-9B | mainline | +5.2% | +13.6% | +8.0% | +4.9% |
+| Spark Qwen3.5-9B | vLLM | +25.2% | +99.7% | +1019.8% | +913.2% |
+| P100 Qwen3.5-4B | mainline Vulkan | +771.6% | +549.7% | +1589.3% | +2351.9% |
+| P100 Qwen3.5-9B | mainline Vulkan | +93.7% | +89.3% | +969.9% | +1240.9% |
+| Bonsai 2.5 | mainline Q2_0 | +258.9% | n/a | +4465.4% | +4493.3% |
+| Qwen3.8-27B | mainline | +1.9% | n/a | +8.8% | +7.2% |
+| Qwen3.8-27B | vLLM | +47.8% | n/a | +830.0% | +703.0% |
+| Qwen3.8-27B | SGLang | +41.4% | n/a | +827.1% | +685.3% |
+
+Mainline Q2_0 Bonsai produced malformed text in both 4096- and 512-token batch checks. Its Bonsai figures above are therefore throughput-only and are not a quality-equivalent comparison. The mainline CLI was used because the current server parser rejected that output with HTTP 500.

@@ -48,7 +48,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
-        hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size;
+        // [raw key | pooled key]: the pooled key of a block of compress_ratio cells lives in its last member's row
+        hparams_idx.n_embd_head_k_full = 2*model.hparams.indexer_head_size;
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
@@ -168,16 +169,36 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     }
 }
 
+void llama_memory_hybrid_idx::qsa_repool_set(llama_seq_id seq_id) {
+    if (!mem_idx) {
+        return;
+    }
+    if (qsa_repool_strm.size() != mem_idx->get_n_stream()) {
+        qsa_repool_strm.assign(mem_idx->get_n_stream(), false);
+    }
+    if (seq_id < 0) {
+        std::fill(qsa_repool_strm.begin(), qsa_repool_strm.end(), true);
+    } else {
+        qsa_repool_strm[mem_idx->seq_stream(seq_id)] = true;
+    }
+}
+
 void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (mem_idx) {
         mem_idx->seq_add(seq_id, p0, p1, shift);
+        if (shift != 0) {
+            qsa_repool_set(seq_id);
+        }
     }
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
+    if (d != 1) {
+        qsa_repool_set(seq_id);
+    }
 
     if (mem_idx) {
         mem_idx->seq_div(seq_id, p0, p1, d);
@@ -339,64 +360,76 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-void llama_memory_hybrid_idx_context::set_input_qsa(
-        ggml_tensor * cell_blk,
+void llama_memory_hybrid_idx_context::set_input_qsa_sel(
         ggml_tensor * blk_cells,
-        ggml_tensor * blk_pos,
-        ggml_tensor * bias,
+        ggml_tensor * blk_mask,
+        ggml_tensor * tail_cells,
+        ggml_tensor * tail_cells_g,
+        ggml_tensor * tail_mask,
+        ggml_tensor * blk_rep,
+        ggml_tensor * new_cells,
+        ggml_tensor * new_rep,
+        ggml_tensor * new_pos,
         const llama_ubatch * ubatch,
-        uint32_t ratio,
-        bool blk_bias) const {
-    GGML_ASSERT(ratio > 0);
+        uint32_t ratio) const {
+    GGML_ASSERT(ratio > 1);
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(cell_blk->buffer));
-
-    const int64_t n_kv     = cell_blk->ne[0];
-    const int64_t n_ns     = cell_blk->ne[1];        // streams in this ubatch
-    const int64_t n_blocks = blk_pos->ne[0]/(4*n_ns);
-    const int64_t n_tokens = ubatch->n_tokens;
     const int64_t r        = ratio;
+    const int64_t n_blocks = blk_cells->ne[1];
+    const int64_t n_ns     = blk_cells->ne[2];       // streams in this ubatch
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t n_kv     = get_idx()->get_n_kv();
 
     GGML_ASSERT(n_tokens % n_ns == 0);
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
 
-    int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
-    int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
-    int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
-    float   * dst_bias      = (float   *) bias->data;
+    GGML_ASSERT(blk_mask->type == GGML_TYPE_F16 && blk_mask->ne[0] == n_blocks && blk_mask->ne[1] == n_tps && blk_mask->ne[3] == n_ns);
+    // r - 1 tail slots, then masked padding
+    const int64_t n_tail = tail_cells->ne[0];
+    GGML_ASSERT(n_tail >= r - 1 && tail_cells->ne[1] == n_tps && tail_cells->ne[2] == n_ns);
 
-    // block b covers [b*ratio, (b+1)*ratio), so its first token is at b*ratio
-    // all mrope sections carry it: exact for text, approximate for images
-    for (int64_t sec = 0; sec < 4; ++sec) {
-        for (int64_t s = 0; s < n_ns; ++s) {
-            for (int64_t b = 0; b < n_blocks; ++b) {
-                dst_blk_pos[sec*(n_blocks*n_ns) + s*n_blocks + b] = (int32_t) (b*r);
-            }
-        }
-    }
+    // a graph uses only some of these inputs (unused ones have no buffer): fill host copies, then set the used ones
+    std::vector<int32_t> h_blk_cells (ggml_nelements(blk_cells));
+    std::vector<ggml_fp16_t> h_blk_mask(ggml_nelements(blk_mask));
+    std::vector<int32_t> h_tail_cells(ggml_nelements(tail_cells));
+    std::vector<float>   h_tail_mask (ggml_nelements(tail_mask));
+    std::vector<int32_t> h_blk_rep   (ggml_nelements(blk_rep));
+    std::vector<int32_t> h_new_cells (ggml_nelements(new_cells));
+    std::vector<int64_t> h_new_rep   (ggml_nelements(new_rep));
+    std::vector<int32_t> h_new_pos   (ggml_nelements(new_pos));
 
-    // one pass per stream: cell j is a different token in each, so no mapping is shared
-    std::vector<int32_t> blk_of(n_kv);
-    std::vector<int32_t> filled(n_blocks);
+    const int64_t kv_size = mem->get_mem_idx()->get_size();
+    const int64_t n_new_g = new_rep->ne[0];
+    int64_t       n_new   = 0;
+
+    // a block is pooled into its last member's row; padding pools re-pool into rows nobody reads as a pooled key
+    std::vector<int64_t> pad_rows;
+
+    int32_t * dst_blk_cells  = h_blk_cells.data();
+    ggml_fp16_t * dst_blk_mask = h_blk_mask.data();
+    int32_t * dst_tail_cells = h_tail_cells.data();
+    float   * dst_tail_mask  = h_tail_mask.data();
+
+    std::vector<int32_t>      filled(n_blocks);
+    std::vector<llama_seq_id> blk_seq(n_blocks);
+    std::vector<int32_t>      pos_cell; // cell of each position below n_blocks*r, -1 if none
 
     for (int64_t s = 0; s < n_ns; ++s) {
-        // ubatch index s*n_tps belongs to this stream; ask which cells array it uses
+        // one sequence per stream: positions name cells only within a sequence
         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
         const auto & cells = mem->get_mem_idx()->get_cells(seq_of_stream);
 
-        int32_t * cur_cell_blk  = dst_cell_blk  + s*n_kv;
+        const uint32_t strm   = mem->get_mem_idx()->seq_stream(seq_of_stream);
+        const int64_t  row0   = (int64_t) strm*kv_size;
+        const bool     repool = mem->qsa_repool(strm);
+
         int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
 
-        // an incomplete block cannot be pooled; the bias below forces those tail cells in
-        // -1 means no usable block, and block 0 only keeps the gather in range
-        std::fill(blk_of.begin(),  blk_of.end(),  -1);
-        std::fill(filled.begin(),  filled.end(),   0);
         std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
-
-        // a cell no block covers needs its own -inf, which a per-block bias cannot carry
-        // every cache path keeps the position below the cell window, so this stays false
-        bool oor = false;
+        std::fill(filled.begin(),  filled.end(),  0);
+        std::fill(blk_seq.begin(), blk_seq.end(), -1);
+        pos_cell.assign(n_blocks*r, -1);
 
         for (int64_t j = 0; j < n_kv; ++j) {
             if (cells.is_empty(j)) {
@@ -405,26 +438,61 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
             const llama_pos p = cells.pos_get(j);
             const int64_t   b = p/r;
+            GGML_ASSERT(b < n_blocks && "qsa: cell position runs past the cell window");
 
-            if (b >= n_blocks) {
-                oor = true;
-                continue;
+            const llama_seq_id sj = cells.seq_get(j);
+            if (blk_seq[b] < 0) {
+                blk_seq[b] = sj;
             }
+            GGML_ASSERT(blk_seq[b] == sj && "qsa: one sequence per stream");
 
-            blk_of[j] = (int32_t) b;
             cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+            pos_cell[p] = (int32_t) j;
             filled[b]++;
         }
 
-        GGML_ASSERT((!blk_bias || !oor) && "qsa: cell position runs past the cell window");
+        // the pooled key of each block, and the blocks to pool now
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            const int32_t last = cur_blk_cells[b*r + r - 1];
+            h_blk_rep[s*n_blocks + b] = (int32_t) (row0 + (filled[b] == r ? last : 0));
+        }
 
-        // per-block mode keeps an unpooled cell's real block, so the block's own -inf reaches it
-        // per-cell mode carries that -inf itself and only needs the gather in range
-        for (int64_t j = 0; j < n_kv; ++j) {
-            if (blk_of[j] >= 0 && filled[blk_of[j]] < r && !blk_bias) {
-                blk_of[j] = -1;
+        auto add_new = [&](int64_t b) {
+            GGML_ASSERT(n_new < n_new_g);
+            for (int64_t k = 0; k < r; ++k) {
+                h_new_cells[n_new*r + k] = (int32_t) (row0 + cur_blk_cells[b*r + k]);
             }
-            cur_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
+            h_new_rep[n_new] = row0 + cur_blk_cells[b*r + r - 1];
+            for (int64_t sec = 0; sec < 4; ++sec) {
+                h_new_pos[sec*n_new_g + n_new] = (int32_t) (b*r);
+            }
+            n_new++;
+        };
+
+        if (repool) {
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                if (filled[b] == r) {
+                    add_new(b);
+                }
+            }
+            mem->qsa_repool_done(strm);
+        } else {
+            // the ubatch's tokens that complete a block, the block's other members are already in the cache
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const llama_pos q = ubatch->pos[s*n_tps + ii];
+                const int64_t   b = q/r;
+                if ((q + 1) % r == 0 && filled[b] == r) {
+                    add_new(b);
+                }
+            }
+        }
+
+        // rows of this ubatch's tokens that are not a block's last member
+        for (int64_t ii = 0; ii < n_tps && (int64_t) pad_rows.size() < n_new_g; ++ii) {
+            const llama_pos q = ubatch->pos[s*n_tps + ii];
+            if ((q + 1) % r != 0 && q < (llama_pos) pos_cell.size() && pos_cell[q] >= 0) {
+                pad_rows.push_back(row0 + pos_cell[q]);
+            }
         }
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {
@@ -432,34 +500,82 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
             const llama_pos    q      = ubatch->pos[i];
 
-            // the tail is an incomplete block and is always visible, as in the reference
-            const llama_pos tail_start = (q + 1)/r*r;
+            // complete blocks that end at or before the token, then the token's incomplete block
+            const int64_t n_vis = (q + 1)/r;
 
-            if (blk_bias) {
-                // a block sits wholly inside or outside the tail, so one value covers it
-                // the caller adds the attention mask, which drops empty, foreign and future cells
-                float * cur_blk_bias = dst_bias + i*n_blocks;
+            static const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
+            static const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-INFINITY);
 
-                for (int64_t b = 0; b < n_blocks; ++b) {
-                    // finite, so it can never meet a -inf and produce a nan
-                    cur_blk_bias[b] = b*r >= tail_start ? 1e9f : (filled[b] < r ? -INFINITY : 0.0f);
-                }
-
-                continue;
+            ggml_fp16_t * cur_mask = dst_blk_mask + i*n_blocks;
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                const bool vis = b < n_vis && filled[b] == r && blk_seq[b] == seq_id;
+                cur_mask[b] = vis ? f16_zero : f16_ninf;
             }
 
-            float * cur_bias = dst_bias + i*n_kv;
-
-            for (int64_t j = 0; j < n_kv; ++j) {
-                float v = -INFINITY;
-
-                if (!cells.is_empty(j) && cells.seq_has(j, seq_id) && cells.pos_get(j) <= q) {
-                    // finite, so it can never meet a -inf and produce a nan
-                    v = cells.pos_get(j) >= tail_start ? 1e9f : (blk_of[j] < 0 ? -INFINITY : 0.0f);
-                }
-
-                cur_bias[j] = v;
+            int32_t * cur_tail      = dst_tail_cells + i*n_tail;
+            float   * cur_tail_mask = dst_tail_mask  + i*n_tail;
+            for (int64_t k = 0; k < n_tail; ++k) {
+                const llama_pos pt = (llama_pos) (n_vis*r + k);
+                const int32_t   c  = k < r - 1 && pt <= q && pt < (llama_pos) pos_cell.size() ? pos_cell[pt] : -1;
+                cur_tail[k]      = c >= 0 ? c : (int32_t) n_kv;
+                cur_tail_mask[k] = c >= 0 ? 0.0f : -INFINITY;
             }
         }
     }
+
+    // padding: pool any cells into a row whose pooled half is never read
+    if (n_new < n_new_g) {
+        GGML_ASSERT(!pad_rows.empty() && "qsa: no row to pad the pooling into");
+    }
+    for (int64_t i = n_new; i < n_new_g; ++i) {
+        const int64_t row = pad_rows[(i - n_new) % pad_rows.size()];
+        for (int64_t k = 0; k < r; ++k) {
+            h_new_cells[i*r + k] = (int32_t) row;
+        }
+        h_new_rep[i] = row;
+    }
+
+    auto put = [](ggml_tensor * t, const void * src) {
+        if (t->buffer != nullptr) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(t->buffer));
+            memcpy(t->data, src, ggml_nbytes(t));
+        }
+    };
+    put(blk_cells,  h_blk_cells.data());
+    put(blk_mask,   h_blk_mask.data());
+    put(tail_cells, h_tail_cells.data());
+    put(tail_mask,  h_tail_mask.data());
+    put(blk_rep,    h_blk_rep.data());
+    put(new_cells,  h_new_cells.data());
+    put(new_rep,    h_new_rep.data());
+    put(new_pos,    h_new_pos.data());
+
+    for (auto & c : h_tail_cells) {
+        c = c == (int32_t) n_kv ? 0 : c;
+    }
+    put(tail_cells_g, h_tail_cells.data());
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_qsa_n_new(const llama_ubatch & ubatch, uint32_t ratio, uint32_t n_blocks) const {
+    GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+
+    const uint32_t n_ns  = get_n_stream();
+    const uint32_t n_tps = ubatch.n_tokens/n_ns;
+
+    uint32_t n = 0;
+    for (uint32_t s = 0; s < n_ns; ++s) {
+        // a reserve ubatch (graph_reserve) carries no per-token sequence ids, only the unique ones
+        const llama_seq_id * ids = ubatch.seq_id ? ubatch.seq_id[s*n_tps] : nullptr;
+        const llama_seq_id   seq = ids ? ids[0] : (s < ubatch.n_seqs_unq ? ubatch.seq_id_unq[s] : 0);
+        const uint32_t      strm = mem->get_mem_idx()->seq_stream(seq);
+        // a run of n_tps positions completes at most ceil(n_tps/ratio) blocks
+        n += mem->qsa_repool(strm) ? n_blocks : (n_tps + ratio - 1)/ratio;
+    }
+
+    return std::max(n, 1u);
+}
+
+ggml_tensor * llama_memory_hybrid_idx_context::get_idx_storage(int32_t il) const {
+    GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+    return mem->get_mem_idx()->get_k_storage(il);
 }

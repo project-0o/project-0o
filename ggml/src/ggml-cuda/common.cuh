@@ -52,12 +52,14 @@
 #define GGML_CUDA_CC_VOLTA           700
 #define GGML_CUDA_CC_TURING          750
 #define GGML_CUDA_CC_AMPERE          800
+#define GGML_CUDA_CC_AMPERE_GA10X    860
 #define GGML_CUDA_CC_ADA_LOVELACE    890
 #define GGML_CUDA_CC_HOPPER          900
 // While BW spans CC 1000, 1100 & 1200, we are integrating Tensor Core instructions available to 1200 family, see
 // https://docs.nvidia.com/cutlass/media/docs/cpp/blackwell_functionality.html#blackwell-sm120-gemms
 #define GGML_CUDA_CC_BLACKWELL       1200
 #define GGML_CUDA_CC_DGX_SPARK       1210
+#define GGML_CUDA_CC_GB10            GGML_CUDA_CC_DGX_SPARK
 #define GGML_CUDA_CC_RUBIN           1300
 #define GGML_CUDA_CC_OFFSET_AMD      0x1000000
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
@@ -119,6 +121,20 @@
     (CUDART_VERSION >= 12030 || (!(defined(_MSC_VER) && !defined(__clang__)) && CUDART_VERSION >= 11080))
 #    define GGML_CUDA_USE_PDL
 #endif  // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUDART_VERSION >= 12030 || (!(defined(_MSC_VER) && !defined(__clang__)) && CUDART_VERSION >= 11080))
+
+static __device__ __forceinline__ void ggml_cuda_syncwarp() {
+#ifndef GGML_USE_HIP
+    __syncwarp();
+#endif // GGML_USE_HIP
+}
+
+static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+    GGML_UNUSED(p);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
 
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
 #if defined(GGML_CUDA_USE_PDL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
@@ -353,6 +369,14 @@ static bool ampere_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 }
 
+static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignment) {
+    GGML_ASSERT(tensor != nullptr);
+    return (reinterpret_cast<uintptr_t>(tensor->data) % alignment) == 0 &&
+           tensor->nb[1] % alignment == 0 &&
+           tensor->nb[2] % alignment == 0 &&
+           tensor->nb[3] % alignment == 0;
+}
+
 static bool cp_async_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 }
@@ -429,6 +453,17 @@ struct ggml_cuda_unroll<1> {
         f(0, args...);
     }
 };
+
+// 0o: shuffle helpers used by kernels ported from upstream (gated-delta-net-mma)
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_shfl(T value, int src_lane, int width = WARP_SIZE) {
+    return __shfl_sync(0xffffffff, value, src_lane, width);
+}
+
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_shfl_up(T value, unsigned delta, int width = WARP_SIZE) {
+    return __shfl_up_sync(0xffffffff, value, delta, width);
+}
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
@@ -1594,6 +1629,40 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_pool & pool() {
         return pool(device);
+    }
+
+    bool mmq_reuse = false;
+    std::vector<std::unique_ptr<ggml_cuda_pool_alloc<char>>> mmq_cache_allocations;
+    const ggml_tensor * mmq_cache_src1 = nullptr;
+    const ggml_tensor * mmq_cache_ids = nullptr;
+    const void * mmq_cache_ptr = nullptr;
+    ggml_type mmq_cache_type = GGML_TYPE_COUNT;
+    int64_t mmq_cache_ne10_padded = 0;
+    int64_t mmq_cache_ne11 = 0;
+    bool mmq_cache_native_fp4 = false;
+    bool mmq_cache_dedup_bcast = false;
+    int mmq_cache_layout = -1;
+    const ggml_tensor * mmq_map_ids = nullptr;
+    int64_t mmq_map_ne02 = 0;
+    int64_t mmq_map_ne12 = 0;
+    int64_t mmq_map_ne11 = 0;
+    bool mmq_map_dedup_bcast = false;
+    const int32_t * mmq_map_src1 = nullptr;
+    const int32_t * mmq_map_dst = nullptr;
+    const int32_t * mmq_map_bounds = nullptr;
+
+    void mmq_cache_reset() {
+        mmq_reuse = false;
+        mmq_cache_src1 = nullptr;
+        mmq_cache_ids = nullptr;
+        mmq_cache_ptr = nullptr;
+        mmq_map_ids = nullptr;
+        mmq_map_src1 = nullptr;
+        mmq_map_dst = nullptr;
+        mmq_map_bounds = nullptr;
+        while (!mmq_cache_allocations.empty()) {
+            mmq_cache_allocations.pop_back();
+        }
     }
 };
 

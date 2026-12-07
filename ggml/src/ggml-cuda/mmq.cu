@@ -5,6 +5,38 @@
 
 #include <cstdint>
 
+const char * ggml_cuda_mmq_cache_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, int64_t ne10_padded, int64_t ne11, bool native_fp4, bool dedup_bcast, int layout) {
+    if (!ctx.mmq_reuse || ctx.mmq_cache_ptr == nullptr || ctx.mmq_cache_src1 != src1 || ctx.mmq_cache_ids != ids ||
+            ctx.mmq_cache_type != src0->type || ctx.mmq_cache_ne10_padded != ne10_padded || ctx.mmq_cache_ne11 != ne11 ||
+            ctx.mmq_cache_native_fp4 != native_fp4 || ctx.mmq_cache_dedup_bcast != dedup_bcast || ctx.mmq_cache_layout != layout) {
+        return nullptr;
+    }
+    return (const char *) ctx.mmq_cache_ptr;
+}
+
+static char * mmq_cache_alloc(ggml_backend_cuda_context & ctx, size_t nbytes) {
+    auto alloc = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes);
+    char * ptr = alloc->ptr;
+    ctx.mmq_cache_allocations.push_back(std::move(alloc));
+    return ptr;
+}
+
+const char * ggml_cuda_mmq_cache_store(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, int64_t ne10_padded, int64_t ne11, bool native_fp4, bool dedup_bcast, size_t nbytes, int layout) {
+    const char * ptr = mmq_cache_alloc(ctx, nbytes);
+    ctx.mmq_cache_src1 = src1;
+    ctx.mmq_cache_ids = ids;
+    ctx.mmq_cache_ptr = ptr;
+    ctx.mmq_cache_type = src0->type;
+    ctx.mmq_cache_ne10_padded = ne10_padded;
+    ctx.mmq_cache_ne11 = ne11;
+    ctx.mmq_cache_native_fp4 = native_fp4;
+    ctx.mmq_cache_dedup_bcast = dedup_bcast;
+    ctx.mmq_cache_layout = layout;
+    return ptr;
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -131,22 +163,34 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    const bool reuse = ctx.mmq_reuse && src0->op != GGML_OP_VIEW && (ids ? ne12 : ne11) <= 8;
+
     if (!ids) {
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block +
             ggml_cuda_mmq_get_J_max(src0->type, fallback, cc, ne11) * sizeof(block_q8_1_mmq);
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        const char * src1_q8_1 = reuse ? ggml_cuda_mmq_cache_lookup(ctx, src0, src1, nullptr, ne10_padded, ne11, use_native_fp4, false, 0) : nullptr;
+        const bool cache_hit = src1_q8_1 != nullptr;
+        ggml_cuda_pool_alloc<char> src1_q8_1_alloc(ctx.pool());
+        if (!cache_hit) {
+            if (reuse) {
+                src1_q8_1 = ggml_cuda_mmq_cache_store(ctx, src0, src1, nullptr, ne10_padded, ne11, use_native_fp4, false, nbytes_src1_q8_1, 0);
+            } else {
+                src1_q8_1_alloc.alloc(nbytes_src1_q8_1);
+                src1_q8_1 = src1_q8_1_alloc.ptr;
+            }
+        }
 
-        {
+        if (!cache_hit) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
             if (use_native_fp4) {
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_fp4_cuda(src1_d, nullptr, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else {
-                quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_q8_1_cuda(src1_d, nullptr, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
             }
             CUDA_CHECK(cudaGetLastError());
@@ -159,7 +203,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) src1_q8_1, nullptr, nullptr, dst_d,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
@@ -176,33 +220,73 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
-
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
+    const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block +
+        ggml_cuda_mmq_get_J_max(src0->type, fallback, cc, ne11) * sizeof(block_q8_1_mmq);
+    const int64_t ne11_flat = ne12*n_expert_used;
+    const int64_t ne12_flat = 1;
+    const int64_t ne13_flat = 1;
+    const char * src1_q8_1 = reuse ? ggml_cuda_mmq_cache_lookup(ctx, src0, src1, ids, ne10_padded, ne11_flat, use_native_fp4, dedup_bcast, 0) : nullptr;
+    const bool cache_hit = src1_q8_1 != nullptr;
+    ggml_cuda_pool_alloc<char> src1_q8_1_alloc(ctx.pool());
+    if (!cache_hit) {
+        if (reuse) {
+            src1_q8_1 = ggml_cuda_mmq_cache_store(ctx, src0, src1, ids, ne10_padded, ne11_flat, use_native_fp4, dedup_bcast, nbytes_src1_q8_1, 0);
+        } else {
+            src1_q8_1_alloc.alloc(nbytes_src1_q8_1);
+            src1_q8_1 = src1_q8_1_alloc.ptr;
+        }
+    }
 
-    {
+    const bool map_hit = reuse && ctx.mmq_map_ids == ids && ctx.mmq_map_ne02 == ne02 && ctx.mmq_map_ne12 == ne12 &&
+        ctx.mmq_map_ne11 == ne11 && ctx.mmq_map_dedup_bcast == dedup_bcast;
+    const int32_t * ids_src1 = nullptr;
+    const int32_t * ids_dst = nullptr;
+    const int32_t * expert_bounds = nullptr;
+    ggml_cuda_pool_alloc<int32_t> ids_src1_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> ids_dst_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> expert_bounds_alloc(ctx.pool());
+    if (map_hit) {
+        ids_src1 = ctx.mmq_map_src1;
+        ids_dst = ctx.mmq_map_dst;
+        expert_bounds = ctx.mmq_map_bounds;
+    } else if (reuse) {
+        ids_src1 = (const int32_t *) mmq_cache_alloc(ctx, ne_get_rows*sizeof(int32_t));
+        ids_dst = (const int32_t *) mmq_cache_alloc(ctx, ne_get_rows*sizeof(int32_t));
+        expert_bounds = (const int32_t *) mmq_cache_alloc(ctx, (ne02 + 1)*sizeof(int32_t));
+    } else {
+        ids_src1_alloc.alloc(ne_get_rows);
+        ids_dst_alloc.alloc(ne_get_rows);
+        expert_bounds_alloc.alloc(ne02 + 1);
+        ids_src1 = ids_src1_alloc.ptr;
+        ids_dst = ids_dst_alloc.ptr;
+        expert_bounds = expert_bounds_alloc.ptr;
+    }
+
+    if (!map_hit) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, const_cast<int32_t *>(ids_src1),
+            const_cast<int32_t *>(ids_dst), const_cast<int32_t *>(expert_bounds),
             ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
+        if (reuse) {
+            ctx.mmq_map_ids = ids;
+            ctx.mmq_map_ne02 = ne02;
+            ctx.mmq_map_ne12 = ne12;
+            ctx.mmq_map_ne11 = ne11;
+            ctx.mmq_map_dedup_bcast = dedup_bcast;
+            ctx.mmq_map_src1 = ids_src1;
+            ctx.mmq_map_dst = ids_dst;
+            ctx.mmq_map_bounds = expert_bounds;
+        }
     }
 
-    const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block +
-        ggml_cuda_mmq_get_J_max(src0->type, fallback, cc, ne11) * sizeof(block_q8_1_mmq);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
-
-    const int64_t ne11_flat = ne12*n_expert_used;
-    const int64_t ne12_flat = 1;
-    const int64_t ne13_flat = 1;
-
-    {
+    if (!cache_hit) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -210,17 +294,17 @@ void ggml_cuda_mul_mat_q(
         if (dedup_bcast) {
             // quantize each token once, scatter its block to all n_expert_used slots
             if (use_native_fp4) {
-                quantize_scatter_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+                quantize_scatter_mmq_fp4_cuda(src1_d, ids_src1, const_cast<char *>(src1_q8_1), src0->type, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
-                quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+                quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1, const_cast<char *>(src1_q8_1), src0->type, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             }
         } else if (use_native_fp4) {
-            quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+            quantize_mmq_fp4_cuda(src1_d, ids_src1, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13,
                                     ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+            quantize_mmq_q8_1_cuda(src1_d, ids_src1, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -233,7 +317,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1, ids_dst, expert_bounds, dst_d,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,

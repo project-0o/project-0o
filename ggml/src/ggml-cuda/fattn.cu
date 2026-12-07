@@ -140,8 +140,17 @@ static bool ggml_cuda_flash_attn_ext_mma_q8(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+    // 0o: more than 8 tokens only with the sparse hint (ggml_flash_attn_ext_set_sparse): the cell lists bound the
+    // work per query tile, and the dense f16 path would convert the whole cache
+    static const bool sparse_enabled = []() {
+        const char * env = getenv("GGML_CUDA_FA_SPARSE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const bool sparse = sparse_enabled && n_kv_max > 0 && n_kv_max <= K->ne[1] && Q->ne[1] > 8 && mask &&
+        Q->ne[2] / K->ne[2] >= 8 && (Q->ne[2] / K->ne[2]) % 8 == 0;
     if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) ||
-            K->type != GGML_TYPE_Q8_0 || (V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0) || Q->ne[1] > 8 || dst->src[7] ||
+            K->type != GGML_TYPE_Q8_0 || (V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0) || (Q->ne[1] > 8 && !sparse) || dst->src[7] ||
             Q->ne[0] != V->ne[0] || (Q->ne[0] != 128 && Q->ne[0] != 256) ||
             K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
         return false;
@@ -171,6 +180,9 @@ static bool ggml_cuda_flash_attn_ext_mma_q8(ggml_backend_cuda_context & ctx, ggm
     const int ncols2 = !use_gqa_opt ? 1 : gqa_ratio > 4 ? 8 : gqa_ratio > 2 ? 4 : gqa_ratio > 1 ? 2 : 1;
     if (ncols2 == 1 && cc == GGML_CUDA_CC_VOLTA) {
         return false;
+    }
+    if (Q->ne[1] > 8 && ncols2 != 8) {
+        return false; // the sparse path needs the full 8-head grouping
     }
     const bool v_q4 = V->type == GGML_TYPE_Q4_0;
     if (Q->ne[0] == 256) {

@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
 
 template <int S_v, bool KDA, bool keep_rs_t>
@@ -292,6 +293,38 @@ static void ggml_cuda_op_gated_delta_net_impl(
     if (cache != nullptr) {
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
+    }
+
+    // 0o: chunked tensor-core kernel (from upstream) for prefill without snapshots: same recurrence, chunked
+    static const bool use_mma = getenv("GGML_CUDA_GDN_MMA") == nullptr || atoi(getenv("GGML_CUDA_GDN_MMA")) != 0;
+    if (use_mma && !kda && !keep_rs) {
+        ggml_cuda_gdn_mma_args args = {
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            H, neqk1, n_tokens, n_seqs, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, scale,
+            S_v == 128 && neq0 == 128, // K == 1: only slot 0 is written, the slot stride does not matter
+        };
+        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+            return;
+        }
+    }
+
+    // 0o: with state snapshots (recurrent rollback, K > 1) only the last K tokens need them: the chunked kernel
+    // runs the tokens before them into a temporary state, the snapshotting kernel the last K from there
+    if (use_mma && !kda && keep_rs && n_seqs == 1 && n_tokens >= 64 + K) {
+        const int64_t n_head = n_tokens - K;
+        ggml_cuda_pool_alloc<float> tmp_state(ctx.pool(), S_v * S_v * H * n_seqs);
+        ggml_cuda_gdn_mma_args args = {
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, tmp_state.get(),
+            H, neqk1, n_head, n_seqs, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, scale,
+            S_v == 128 && neq0 == 128,
+        };
+        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+            launch_gated_delta_net<false, true>(q_d + n_head*sq2, k_d + n_head*sq2, v_d + n_head*sv2,
+                g_d + n_head*sb2, b_d + n_head*sb2, tmp_state.get(), dst_d + n_head*S_v*H, state_d,
+                S_v, H, K, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+            return;
+        }
     }
 
     if (kda) {

@@ -27,6 +27,11 @@ struct fattn_rel_bias {
     const float * table;
     int32_t       s_kpos; // elements between the kpos of two streams, 0 if shared
     int32_t       n_rows;
+    // 0o: sparse attention (ggml_flash_attn_ext_set_sparse): per stream and query tile, the cells of the compacted
+    // mask columns (-1 = padding); only the q8_0 MMA kernel reads it
+    const int   * sidx;
+    int32_t       s_sidx_seq;  // elements between the lists of two streams
+    int32_t       s_sidx_tile; // elements between the lists of two query tiles
 };
 
 static __device__ __forceinline__ float fattn_rel_bias_at(const fattn_rel_bias & rb, const int token, const int k, const int head_stride) {
@@ -43,6 +48,9 @@ static __device__ __forceinline__ fattn_rel_bias fattn_rel_bias_offset(
         r.kpos  += int64_t(sequence)*rb.s_kpos;
         r.qpos  += int64_t(sequence)*ne01;
         r.table += (int64_t(sequence)*ne01*ne02 + head)*rb.n_rows;
+    }
+    if (rb.sidx) {
+        r.sidx += int64_t(sequence)*rb.s_sidx_seq;
     }
     return r;
 }
@@ -748,6 +756,119 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// 0o: sparse attention. For each group of ncols1 queries (one MMA query tile), the mask columns that any of them
+// can see, in ascending order: the cell indices, the compacted mask rows (same layout as a dense mask with n_kv_max
+// columns) and the column count rounded up to nbatch_fa (the tile loop bound), padded with -1 / -inf.
+// The selection follows the mask exactly, so the attention result equals the dense masked one.
+template <int ncols1>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_mask_to_sparse_0o(
+        const half * __restrict__ mask_ptr, int * __restrict__ idx_ptr, half * __restrict__ cmask_ptr, int * __restrict__ KV_max,
+        const int ne30, const int n_queries, const int n_kv_max, const int nbatch_fa, const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int warp_size       = WARP_SIZE;
+    constexpr int nwarps          = 256/warp_size;
+    constexpr int values_per_lane = 8;
+
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int sequence = blockIdx.y;
+    const int group    = blockIdx.x;
+    const int ngroups  = gridDim.x;
+
+    const int q0 = group*ncols1;
+    const int nq = min(ncols1, n_queries - q0);
+
+    const half * mask  = mask_ptr + sequence*s33 + int64_t(q0)*s31;
+    int        * idx   = idx_ptr   + (int64_t(sequence)*ngroups + group)*n_kv_max;
+    half       * cmask = cmask_ptr + (int64_t(sequence)*ngroups*ncols1 + q0)*n_kv_max;
+
+    __shared__ int warp_offsets[nwarps];
+    __shared__ int row_count;
+    __shared__ int chunk_count;
+
+    if (tid == 0) {
+        row_count = 0;
+    }
+    __syncthreads();
+
+    const half neg_inf = __float2half(-INFINITY);
+
+    for (int i0 = 0; i0 < ne30; i0 += 256*values_per_lane) {
+        half     vals[values_per_lane][ncols1];
+        uint32_t sel_warp[values_per_lane];
+        int warp_count = 0;
+#pragma unroll
+        for (int item = 0; item < values_per_lane; ++item) {
+            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            bool selected = false;
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                vals[item][q] = q < nq && i < ne30 ? mask[q*s31 + i] : neg_inf;
+                selected |= !__hisinf(vals[item][q]) && !__hisnan(vals[item][q]);
+            }
+            sel_warp[item] = __ballot_sync(0xFFFFFFFF, selected);
+            warp_count += __popc(sel_warp[item]);
+        }
+
+        if (lane == 0) {
+            warp_offsets[warp] = warp_count;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int offset = 0;
+#pragma unroll
+            for (int iw = 0; iw < nwarps; ++iw) {
+                const int count = warp_offsets[iw];
+                warp_offsets[iw] = offset;
+                offset += count;
+            }
+            chunk_count = offset;
+        }
+        __syncthreads();
+
+        const uint32_t lane_mask = (1u << lane) - 1u;
+        int warp_item_offset = 0;
+#pragma unroll
+        for (int item = 0; item < values_per_lane; ++item) {
+            const int i   = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            const int dst = row_count + warp_offsets[warp] + warp_item_offset + __popc(sel_warp[item] & lane_mask);
+            if ((sel_warp[item] >> lane) & 1u) {
+                if (dst < n_kv_max) {
+                    idx[dst] = i;
+#pragma unroll
+                    for (int q = 0; q < ncols1; ++q) {
+                        cmask[int64_t(q)*n_kv_max + dst] = vals[item][q];
+                    }
+                }
+            }
+            warp_item_offset += __popc(sel_warp[item]);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            row_count += chunk_count;
+        }
+        __syncthreads();
+    }
+
+    const int count = min(row_count, n_kv_max);
+    const int bound = min(((count + nbatch_fa - 1)/nbatch_fa)*nbatch_fa, n_kv_max);
+    for (int i = count + tid; i < bound; i += blockDim.x) {
+        idx[i] = -1;
+#pragma unroll
+        for (int q = 0; q < ncols1; ++q) {
+            cmask[int64_t(q)*n_kv_max + i] = neg_inf;
+        }
+    }
+    if (tid == 0) {
+        KV_max[sequence*ngroups + group] = bound;
+    }
+}
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1002,7 +1123,8 @@ static __global__ void flash_attn_combine_results(
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
-    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE
+    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE,
+    const bool allow_sparse = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1015,7 +1137,7 @@ void launch_fattn(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    fattn_rel_bias rel_bias = { nullptr, nullptr, nullptr, 0, 0 };
+    fattn_rel_bias rel_bias = { nullptr, nullptr, nullptr, 0, 0, nullptr, 0, 0 };
     if (dst->src[7]) {
         rel_bias.kpos   = (const int *)   dst->src[5]->data;
         rel_bias.qpos   = (const int *)   dst->src[6]->data;
@@ -1044,6 +1166,9 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
+    // the pool frees in reverse order: declare in allocation order (sparse lists, KV_max, then the dst buffers)
+    ggml_cuda_pool_alloc<int>    sparse_idx(pool);
+    ggml_cuda_pool_alloc<half>   sparse_mask(pool);
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
@@ -1127,10 +1252,53 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
+    // 0o: sparse attention (ggml_flash_attn_ext_set_sparse): compact the visible mask columns of each query tile,
+    // then the kernel attends over n_kv_max compacted columns and loads K/V rows through the cell lists
+    const int n_kv_max = allow_sparse && mask && !dst->src[7] && ncols1 == 8 && Q->ne[1] > ncols1 ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool sparse  = n_kv_max > 0 && n_kv_max <= K->ne[1] && n_kv_max % nbatch_fa == 0 && n_kv_max % FATTN_KQ_STRIDE == 0;
+
+    const char * mask_data = mask ? (const char *) mask->data : nullptr;
+    int64_t ne11_eff = K->ne[1];
+    int64_t mask_ne1 = mask ? mask->ne[1] : 0, mask_ne2 = mask ? mask->ne[2] : 0, mask_ne3 = mask ? mask->ne[3] : 0;
+    size_t  mask_nb1 = mask ? mask->nb[1] : 0, mask_nb2 = mask ? mask->nb[2] : 0, mask_nb3 = mask ? mask->nb[3] : 0;
+
+    if (sparse) {
+        GGML_ASSERT(mask->ne[0] >= K->ne[1] && mask->ne[2] == 1 && (mask->ne[3] == 1 || mask->ne[3] == Q->ne[3]));
+        const int64_t n_seq  = Q->ne[3];
+        const int64_t n_rows = int64_t(ntiles_x)*ncols1;
+
+        sparse_idx.alloc(n_seq*ntiles_x*n_kv_max);
+        sparse_mask.alloc(n_seq*n_rows*n_kv_max);
+        KV_max.alloc(n_seq*ntiles_x);
+
+        const int64_t s31 = mask->nb[1] / sizeof(half);
+        const int64_t s33 = mask->ne[3] == 1 ? 0 : mask->nb[3] / sizeof(half);
+        const dim3 blocks(ntiles_x, n_seq, 1);
+        const dim3 block_dim(256, 1, 1);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, block_dim, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_0o<ncols1>, launch_params,
+            (const half *) mask->data, sparse_idx.ptr, sparse_mask.ptr, KV_max.ptr,
+            int(K->ne[1]), int(Q->ne[1]), n_kv_max, nbatch_fa, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+
+        rel_bias.sidx        = sparse_idx.ptr;
+        rel_bias.s_sidx_seq  = ntiles_x*n_kv_max;
+        rel_bias.s_sidx_tile = n_kv_max;
+
+        mask_data = (const char *) sparse_mask.ptr;
+        ne11_eff  = n_kv_max;
+        mask_ne1  = n_rows;
+        mask_ne2  = 1;
+        mask_ne3  = n_seq;
+        mask_nb1  = size_t(n_kv_max)*sizeof(half);
+        mask_nb2  = mask_nb1*n_rows;
+        mask_nb3  = mask_nb2;
+    }
+
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1153,7 +1321,7 @@ void launch_fattn(
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
-    const int ntiles_KV = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
+    const int ntiles_KV = (ne11_eff + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
     if (stream_k) {
@@ -1162,7 +1330,8 @@ void launch_fattn(
         const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-        const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+        // 0o: sparse tiles end at their own column count, far below the KV length the stream-k split assumes
+        const bool use_stream_k = !sparse && (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1251,16 +1420,16 @@ void launch_fattn(
         (const char *) Q->data,
         K_data,
         V_data,
-        mask ? ((const char *) mask->data) : nullptr,
+        mask_data,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
+        K->ne[0], ne11_eff, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        mask_ne1, mask_ne2, mask_ne3,
+        mask_nb1, mask_nb2, mask_nb3,
         rel_bias
     );
     CUDA_CHECK(cudaGetLastError());

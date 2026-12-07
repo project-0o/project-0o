@@ -160,6 +160,9 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_stream() const;
 
+    // the stream that holds a sequence's cells
+    uint32_t seq_stream(llama_seq_id seq_id) const { return seq_to_stream[seq_id]; }
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;

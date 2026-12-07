@@ -6,6 +6,11 @@
 
 #include <cstdint>
 
+const char * ggml_cuda_mmq_cache_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, int64_t ne10_padded, int64_t ne11, bool native_fp4, bool dedup_bcast, int layout);
+const char * ggml_cuda_mmq_cache_store(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, int64_t ne10_padded, int64_t ne11, bool native_fp4, bool dedup_bcast, size_t nbytes, int layout);
+
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
@@ -1451,12 +1456,21 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    const char * src1_q8_1 = ggml_cuda_mmq_cache_lookup(ctx, src0, src1, ids, ne10_padded, ne11, false, false, 1);
+    const bool cache_hit = src1_q8_1 != nullptr;
+    ggml_cuda_pool_alloc<char> src1_q8_1_alloc(ctx.pool());
+    if (!cache_hit) {
+        if (ctx.mmq_reuse) {
+            src1_q8_1 = ggml_cuda_mmq_cache_store(ctx, src0, src1, ids, ne10_padded, ne11, false, false, nbytes_src1_q8_1, 1);
+        } else {
+            src1_q8_1_alloc.alloc(nbytes_src1_q8_1);
+            src1_q8_1 = src1_q8_1_alloc.ptr;
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, nullptr, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1487,7 +1501,7 @@ void ggml_cuda_mul_mat_vec_q(
         if (src0->type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && !ids &&
                 fusion_local.gate == nullptr && fusion_local.x_bias == nullptr &&
                 ne02 == 1 && ne03 == 1 && nchannels_dst == 1 && ne3 == 1 &&
-                ggml_cuda_mul_mat_vec_ptq1_0_nodp4a(src0->data, src1_q8_1.get(), dst_d, ne00, ne01, ncols_dst,
+                ggml_cuda_mul_mat_vec_ptq1_0_nodp4a(src0->data, src1_q8_1, dst_d, ne00, ne01, ncols_dst,
                     s01, stride_col_y, stride_col_dst, stream)) {
             return;
         }
@@ -1499,7 +1513,7 @@ void ggml_cuda_mul_mat_vec_q(
     // single-token Q4_K, plain (2-D) or MUL_MAT_ID with one token
     if (custom_q4 && src0->type == GGML_TYPE_Q4_K && ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
             (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
-            ggml_cuda_mul_mat_vec_q4_k_custom(src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00, ne01, s01,
+            ggml_cuda_mul_mat_vec_q4_k_custom(src0->data, src1_q8_1, ids_d, fusion_local, dst_d, ne00, ne01, s01,
                 nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
         return;
     }
@@ -1508,7 +1522,7 @@ void ggml_cuda_mul_mat_vec_q(
          src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_NVFP4) &&
             ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
             (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
-            ggml_cuda_mul_mat_vec_q4x_custom(src0->type, src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d,
+            ggml_cuda_mul_mat_vec_q4x_custom(src0->type, src0->data, src1_q8_1, ids_d, fusion_local, dst_d,
                 ne00, ne01, s01, nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
         return;
     }
@@ -1517,7 +1531,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (custom_q4 && (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
             ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
             (ids ? ne13 == 1 : (nchannels_dst == 1 && ne02 == 1)) &&
-            ggml_cuda_mul_mat_vec_q56k_custom(src0->type, src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d,
+            ggml_cuda_mul_mat_vec_q56k_custom(src0->type, src0->data, src1_q8_1, ids_d, fusion_local, dst_d,
                 ne00, ne01, s01, nchannels_dst, nchannels_y, s02, stride_channel_y, stride_channel_dst, stream)) {
         return;
     }
@@ -1526,13 +1540,13 @@ void ggml_cuda_mul_mat_vec_q(
     if (!ids && ncols_dst >= 2 && ncols_dst <= 8 && nchannels_dst == 1 && ne02 == 1 && ne03 == 1 && ne3 == 1 &&
             fusion_local.gate == nullptr && fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr &&
             ggml_cuda_custom_nc_use(src0->type, ggml_cuda_info().devices[ctx.device].cc) &&
-            ggml_cuda_mul_mat_vec_nc_custom(src0->type, src0->data, src1_q8_1.get(), dst_d, ne00, ne01, ncols_dst,
+            ggml_cuda_mul_mat_vec_nc_custom(src0->type, src0->data, src1_q8_1, dst_d, ne00, ne01, ncols_dst,
                 s01, stride_col_y, stride_col_dst, stream)) {
         return;
     }
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
