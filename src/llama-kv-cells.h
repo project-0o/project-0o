@@ -324,11 +324,18 @@ public:
                 continue;
             }
 
+            // visit the set bits only (a cell usually has one sequence)
+#if defined(__GLIBCXX__)
+            for (size_t s = m._Find_first(); s < LLAMA_MAX_SEQ; s = m._Find_next(s)) {
+                f((llama_seq_id) s, pos[i], ext[i].tok);
+            }
+#else
             for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
                 if (m.test(s)) {
                     f(s, pos[i], ext[i].tok);
                 }
             }
+#endif
         }
     }
 

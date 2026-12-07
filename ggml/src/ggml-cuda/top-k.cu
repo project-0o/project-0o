@@ -146,6 +146,161 @@ topk_small_final(const uint64_t * cand, int * dst, const int ncand, const int k)
     }
 }
 
+// 0o: medium-k top-k (qwen4exp QSA: 512 blocks of up to ~64k per token and layer). One block per row:
+// a 4-pass 8-bit radix select finds the k-th largest key, a scan in index order keeps every larger value and the
+// first ties, and a bitonic sort orders the k picks. Same keys as top_k_small, so the result equals the descending
+// stable sort's first k.
+#define TOPK_MED_THREADS 1024
+#define TOPK_MED_MAX_K   2048
+#define TOPK_MED_MAX_N   65536
+
+static __device__ __forceinline__ uint32_t topk_med_key(const float v) {
+    uint32_t b = __float_as_uint(v);
+    return b ^ ((b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+// block-wide exclusive prefix sum of one value per thread; also returns the total
+static __device__ __forceinline__ uint32_t topk_med_scan(uint32_t v, uint32_t * warp_sums, uint32_t & total) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+
+    uint32_t x = v;
+#pragma unroll
+    for (int o = 1; o < WARP_SIZE; o <<= 1) {
+        const uint32_t y = __shfl_up_sync(0xFFFFFFFFu, x, o);
+        if (lane >= o) {
+            x += y;
+        }
+    }
+    if (lane == WARP_SIZE - 1) {
+        warp_sums[warp] = x;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t w = lane < (int) (blockDim.x / WARP_SIZE) ? warp_sums[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < WARP_SIZE; o <<= 1) {
+            const uint32_t y = __shfl_up_sync(0xFFFFFFFFu, w, o);
+            if (lane >= o) {
+                w += y;
+            }
+        }
+        warp_sums[lane] = w; // inclusive
+    }
+    __syncthreads();
+    total = warp_sums[blockDim.x / WARP_SIZE - 1];
+    const uint32_t res = (warp > 0 ? warp_sums[warp - 1] : 0) + x - v;
+    __syncthreads();
+    return res;
+}
+
+static __global__ void __launch_bounds__(TOPK_MED_THREADS)
+topk_med_kernel(const float * src, int * dst, const int ncols, const int k) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t warp_sums[WARP_SIZE];
+    __shared__ uint64_t sel[TOPK_MED_MAX_K];
+    __shared__ uint32_t s_prefix, s_krem;
+
+    const float * x = src + int64_t(blockIdx.x)*ncols;
+
+    // radix select: the key of the k-th largest value, and how many of its ties to keep
+    uint32_t prefix = 0;
+    uint32_t pmask  = 0;
+    uint32_t krem   = k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < ncols; i += blockDim.x) {
+            const uint32_t key = topk_med_key(x[i]);
+            if ((key & pmask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 0xFF], 1u);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0;
+            int d = 255;
+            for (; d > 0; --d) {
+                if (acc + hist[d] >= krem) {
+                    break;
+                }
+                acc += hist[d];
+            }
+            s_prefix = prefix | (uint32_t(d) << shift);
+            s_krem   = krem - acc;
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        krem   = s_krem;
+        pmask |= 0xFFu << shift;
+    }
+    const uint32_t thr = prefix; // keys above it are all kept, krem of its ties in index order
+
+    // keep, in index order: every key above thr, and the first krem keys equal to thr
+    uint32_t n_sel = 0;
+    uint32_t n_eq  = 0;
+    for (int base = 0; base < ncols; base += blockDim.x) {
+        const int i = base + threadIdx.x;
+        const uint32_t key = i < ncols ? topk_med_key(x[i]) : 0;
+        const bool gt = i < ncols && key > thr;
+        const bool eq = i < ncols && key == thr;
+
+        uint32_t eq_total;
+        const uint32_t eq_before = topk_med_scan(eq ? 1u : 0u, warp_sums, eq_total);
+        const bool take = gt || (eq && n_eq + eq_before < krem);
+
+        uint32_t take_total;
+        const uint32_t pos = topk_med_scan(take ? 1u : 0u, warp_sums, take_total);
+        if (take) {
+            sel[n_sel + pos] = (uint64_t(key) << 32) | uint64_t(0xFFFFFFFFu - uint32_t(i));
+        }
+        n_sel += take_total;
+        n_eq  += eq_total;
+    }
+    __syncthreads();
+
+    // bitonic sort of the k picks, descending; padded with zeros (below every real key)
+    int n_pad = 1;
+    while (n_pad < k) {
+        n_pad <<= 1;
+    }
+    for (int i = k + threadIdx.x; i < n_pad; i += blockDim.x) {
+        sel[i] = 0;
+    }
+    __syncthreads();
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = threadIdx.x; i < n_pad; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool desc = (i & size) == 0;
+                    const uint64_t a = sel[i];
+                    const uint64_t b = sel[j];
+                    if (desc ? (a < b) : (a > b)) {
+                        sel[i] = b;
+                        sel[j] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        dst[int64_t(blockIdx.x)*k + i] = (int) (0xFFFFFFFFu - uint32_t(sel[i]));
+    }
+}
+
+static bool top_k_med(const float * src, int * dst, const int64_t ncols, const int64_t nrows, const int64_t k, cudaStream_t stream) {
+    if (k <= TOPK_SMALL_MAX_K || k > TOPK_MED_MAX_K || ncols > TOPK_MED_MAX_N || nrows > INT_MAX) {
+        return false;
+    }
+    topk_med_kernel<<<(unsigned) nrows, TOPK_MED_THREADS, 0, stream>>>(src, dst, (int) ncols, (int) k);
+    return true;
+}
+
 static bool top_k_small(ggml_cuda_pool & pool, const float * src, int * dst, const int64_t ncols, const int64_t nrows,
                         const int64_t k, cudaStream_t stream) {
     constexpr int64_t per_chunk = TOPK_SMALL_THREADS*TOPK_SMALL_ELEMS;
@@ -176,6 +331,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
     if (top_k_small(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
+    if (top_k_med(src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
 #ifdef CUB_TOP_K_AVAILABLE

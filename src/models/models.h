@@ -2116,8 +2116,11 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
 
     struct graph : public llm_build_delta_net_base {
-        graph(const llama_model & model, const llm_graph_params & params);
+        // mtp: build the NextN draft head (LLM_GRAPH_TYPE_DECODER_MTP) instead of the trunk
+        graph(const llama_model & model, const llm_graph_params & params, bool mtp = false);
     private:
+        void build_mtp(int * sections);
+
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         ggml_tensor * build_hc_mix(
                     ggml_tensor * x,
@@ -2125,6 +2128,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject, // merged [w_down | w_inject] or nullptr
                     ggml_tensor ** inject,
                             int   il);
 
@@ -2142,13 +2146,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int * sections,
                             int   il);
 
-        // dense self-attention restricted to the cells that top_k names
+        // self-attention over the QSA selection only
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * top_k,
+                    ggml_tensor * sel_cells,
+                    ggml_tensor * sel_mask,
                           float   kq_scale,
                             int   il);
 
@@ -2156,12 +2161,15 @@ struct llama_model_qwen4exp : public llama_model_base {
         // so the layers sharing a ratio share one input set
         std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
 
-        // QSA: token indices this layer's queries may attend to, or nullptr for dense
-        ggml_tensor * build_qsa_top_k(
+        // the selection as a full-cache mask (prefill path): [n_kv, n_tps, n_stream], f16 with flash attention
+        // else f32, 0 for the selected cells and -inf elsewhere
+        ggml_tensor * qsa_topk_mask = nullptr;
+
+        // QSA: the cells this layer's queries attend to and their mask, or {nullptr, nullptr} for dense
+        std::pair<ggml_tensor *, ggml_tensor *> build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                    ggml_tensor * kq_mask,
                             int * sections,
                             int   il);
 
@@ -2192,9 +2200,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   channels,
                             int   il);
 
+        // the gathered PLE embeddings, built before the layers (see the graph constructor)
+        ggml_tensor * build_inp_ple(
+  const llama_memory_hybrid_idx_context * mctx_hyb);
+
         ggml_tensor * build_ple(
              llm_graph_input_rs * inp,
-  const llama_memory_hybrid_idx_context * mctx_hyb,
+                    ggml_tensor * emb,
                     ggml_tensor * hidden,
                             int   il);
 

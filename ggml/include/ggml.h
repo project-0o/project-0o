@@ -578,6 +578,7 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_TOP_K_MASK,
 
         GGML_OP_UNARY,
 
@@ -2460,6 +2461,13 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // 0o: sparse hint. Every query sees at most n_kv_max / ncols of the cells (any ncols consecutive queries
+    // together at most n_kv_max): backends may compact the mask's visible columns per query tile and attend to
+    // those only. The result is the same as the dense masked attention. 0 (default) = no hint.
+    GGML_API void ggml_flash_attn_ext_set_sparse(
+            struct ggml_tensor * a,
+            int32_t              n_kv_max);
+
     // 0o: relative-position bias computed inside the attention (Inkling 2)
     //   kpos:  I32 [n_kv, ne3 or 1]          position of each KV cell, < 0 for an empty cell
     //   qpos:  I32 [n_batch*ne3]             position of each query (stream-major)
@@ -2628,6 +2636,26 @@ extern "C" {
     // broadcast:
     //   ne3 % ne33 == 0
     //
+    // top-k sparse attention mask (as upstream, plus per-stream block tables):
+    // keep the mask cells of the live picks and the extra cells, set the rest to -inf
+    //
+    // mask:   [n_kv,    m1,  m2,  m3]   f16 or f32, broadcast to the rows of top_k
+    // top_k:  [n_top,   ne1, ne2, ne3]  i32, picks of each row
+    // score:  [n_pick,  ne1, ne2, ne3]  f32, can be NULL: a pick is live when its score is above -inf
+    // blocks: [n_blk,   n_pick, b2]     i32, can be NULL: the member cells of each pick (b2 == 1 or ne2), else a pick is a cell
+    // extra:  [n_extra, ne1, ne2, ne3]  i32, can be NULL: cells of each row kept without a pick
+    // res:    [n_kv,    ne1, ne2, ne3]  same type as mask
+    //
+    // res[c, i] = mask[c, i % m] when c is a cell of a live pick of row i or an extra cell of row i, else -inf;
+    // picks and cells out of range are skipped
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
     GGML_API struct ggml_tensor * ggml_lightning_indexer(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -2673,6 +2701,28 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // qwen4exp hyper-connections
+    // hc_pre_gated: x [n_embd, hc, n_tokens], gate [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
+    //   result[i, t] = scale*sum_h x[i, h, t]*sigmoid(gate[i, h, t])
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gate,
+            float                 scale);
+
+    // hc_post_gated: hc_post with comb == NULL meaning the identity and the post weights gated in the op:
+    //   p = gate_out*sigmoid(gate_in*post[dst, t])
+    //   result[i, dst, t] = x[i, t]*p + residual[i, dst, t]               (comb == NULL)
+    //   result[i, dst, t] = x[i, t]*p + sum_src residual*comb             (otherwise)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * comb,
+            float                 gate_in,
+            float                 gate_out);
 
     // custom operators
 

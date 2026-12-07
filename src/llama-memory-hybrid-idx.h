@@ -75,6 +75,12 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // qwen4exp: each indexer row holds [raw key | pooled key]; a block's pooled key sits in its last member's row.
+    // Shifting positions regroups the blocks, so the next ubatch re-pools every block of that stream.
+    bool qsa_repool(uint32_t strm) const { return strm < qsa_repool_strm.size() && qsa_repool_strm[strm]; }
+    void qsa_repool_set(llama_seq_id seq_id);
+    void qsa_repool_done(uint32_t strm) const { if (strm < qsa_repool_strm.size()) { qsa_repool_strm[strm] = false; } }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -83,6 +89,8 @@ private:
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
+
+    mutable std::vector<bool> qsa_repool_strm;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 };
@@ -129,17 +137,30 @@ public:
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
 
-    // block-compressed sparse attention (qwen4exp QSA) over the cells of the indexer cache.
-    // Blocks cut the position line, not the cell array, so no caller assumes a contiguous layout:
-    //   cell_blk  I32 [n_kv, ns]           block each cell belongs to
-    //   blk_cells I32 [ratio*n_blocks, ns] cells making up each block
-    //   blk_pos   I32 [4*n_blocks*ns]      mrope position rows of each block's first token
-    //   bias      F32 [n_kv, n_tokens/ns, ns] -inf where invisible, large where always visible
-    // blk_bias asks for the bias per block instead: [n_blocks, n_tokens/ns, ns]
-    // the caller then adds the attention mask, the only part of the bias that varies within a block
-    void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
-                       ggml_tensor * bias, const llama_ubatch * ubatch, uint32_t ratio,
-                       bool blk_bias) const;
+
+    // QSA with selection by whole blocks (the reference: top indexer_top_k/ratio complete blocks plus
+    // the token's incomplete tail block), all per stream:
+    //   blk_cells  I32 [ratio, n_blocks, n_stream]    member cells of each block (0 for a missing member)
+    //   blk_mask   F16 [n_blocks, n_tps, 1, n_stream] 0 for a complete block the token sees, -inf otherwise
+    //   tail_cells I32 [ratio - 1, n_tps, n_stream]   the token's tail cells, n_kv for a missing one
+    //   tail_cells_g                                  the same with 0 for a missing one (in range for a gather)
+    //   tail_mask  F32 [ratio - 1, n_tps, n_stream]   0 for a tail cell, -inf for a missing one
+    //   blk_rep    I32 [n_blocks, n_stream]           global indexer row of each block's last member (pooled key)
+    //   new_cells  I32 [ratio, n_new]                 global rows of the members of the blocks to pool now
+    //   new_rep    I64 [n_new]                        global row each new pooled key is written to
+    //   new_pos    I32 [4*n_new]                      rope position of each new block
+    // A graph uses only some of them: inputs without a buffer are skipped.
+    void set_input_qsa_sel(ggml_tensor * blk_cells, ggml_tensor * blk_mask,
+                           ggml_tensor * tail_cells, ggml_tensor * tail_cells_g, ggml_tensor * tail_mask,
+                           ggml_tensor * blk_rep, ggml_tensor * new_cells, ggml_tensor * new_rep, ggml_tensor * new_pos,
+                           const llama_ubatch * ubatch, uint32_t ratio) const;
+
+    // blocks to pool in this ubatch, padded to a stable bound: the blocks the ubatch completes, or every block of a
+    // stream that has to be re-pooled
+    uint32_t get_qsa_n_new(const llama_ubatch & ubatch, uint32_t ratio, uint32_t n_blocks) const;
+
+    // the indexer cache storage [row, kv_size, n_stream] of a layer
+    ggml_tensor * get_idx_storage(int32_t il) const;
 
 private:
     const llama_memory_hybrid_idx * mem = nullptr;

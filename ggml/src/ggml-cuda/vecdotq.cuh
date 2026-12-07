@@ -254,7 +254,11 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
         // SIMD dot product of quantized values
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
+        sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
+#else
         sumi = ggml_cuda_dp4a_bytewise(v[i], u[i], sumi);
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
     }
 
     return d8_0*d8_1 * ((T) sumi);

@@ -619,6 +619,13 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_DOWN,    // qwen4exp
     LLM_TENSOR_HC_FFN_UP,      // qwen4exp
     LLM_TENSOR_HC_FFN_INJECT,  // qwen4exp
+    LLM_TENSOR_HC_ATTN_DOWN_INJECT,  // qwen4exp: merged [hc_attn_down | hc_attn_inject]
+    LLM_TENSOR_HC_FFN_DOWN_INJECT,   // qwen4exp: merged [hc_ffn_down | hc_ffn_inject]
+    LLM_TENSOR_ATTN_QKV_GATE,        // qwen4exp: merged [linear-attention qkv | gate]
+    LLM_TENSOR_SSM_BETA_ALPHA_CAT,   // qwen4exp: merged [ssm_beta | ssm_alpha]
+    LLM_TENSOR_NEXTN_HC_HEAD_NORM,   // qwen4exp MTP block
+    LLM_TENSOR_NEXTN_HC_HEAD_DOWN,   // qwen4exp MTP block
+    LLM_TENSOR_NEXTN_HC_HEAD_UP,     // qwen4exp MTP block
     LLM_TENSOR_PLE_KEY,        // qwen4exp
     LLM_TENSOR_PLE_VALUE,      // qwen4exp
     LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp

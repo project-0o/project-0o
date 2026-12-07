@@ -197,6 +197,12 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     cell.pos = p0 - 1;
                     return true;
                 }
+                // 0o: without recurrent layers (e.g. an MTP draft context of a hybrid model) there is no state
+                // to restore, only the position
+                if (rollback >= 1 && std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; })) {
+                    cell.pos = p0 - 1;
+                    return true;
+                }
                 return false;
             }
             // invalidate tails which will be cleared
@@ -1272,6 +1278,20 @@ uint32_t llama_memory_recurrent_context::get_head() const {
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
     return is_full ? 0 : mem->rs_z;
+}
+
+bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (is_full || mem->n_rs_seq != 0 || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        if (mem->cells[mem->head + i].src0 != (int32_t) (mem->head + i)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 uint32_t llama_memory_recurrent_context::get_size() const {

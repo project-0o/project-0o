@@ -224,7 +224,7 @@ bool llama_batch_allocr::init(
             /*.seq_id_unq   =*/ this->seq_id_unq.data(),
             /*.seq_idx      =*/ this->seq_idx.data(),
             /*.output       =*/ batch.logits,
-            /*.data         =*/ {},
+                /*.data         =*/ {},
         };
 
         ubatch_print(ubatch, debug);
