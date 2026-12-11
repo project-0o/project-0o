@@ -762,6 +762,21 @@ llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 4 -b 4
 llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 1 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
 ```
 
+### Tesla P100: Ternary Bonsai 2.5 27B PTQ1_0, q4_0 K/V
+
+| Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 0o | 31.5 | 24.1 | 223.1 | 185.3 |
+
+Measured on the full 16 GB card; mainline was not measured on the P100 with Bonsai. Four concurrent requests are slower in aggregate than one: single-token decode uses the FP16 kernel, while batches of several tokens use the integer path, which the P100 has to emulate (see [Ternary Bonsai 2.5](#ternary-bonsai-25-and-ptq1_0)).
+
+Commands used:
+
+```bash
+# 0o
+./0o-engine-p100 -m models/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf -ngl 999 -c 131072 -np 4 --pp-opt-4bit --host HOST --port 8080
+```
+
 ### DGX Spark: Ternary Bonsai 2.5 27B
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
