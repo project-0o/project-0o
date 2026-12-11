@@ -1642,6 +1642,17 @@ struct ggml_backend_cuda_context {
     bool mmq_cache_native_fp4 = false;
     bool mmq_cache_dedup_bcast = false;
     int mmq_cache_layout = -1;
+    // 0o: prefill-size activation reuse. consecutive MMQ matmuls on the same src1 (GDN input projections,
+    // FFN gate and up) quantize it once into one dedicated buffer. it lives outside the pool: holding pool
+    // allocations across a graph breaks the VMM pool's LIFO order (see mmq_cache_allocations, <= 8 tokens)
+    void *              mmq_big_ptr         = nullptr;
+    size_t              mmq_big_size        = 0;
+    const ggml_tensor * mmq_big_src1        = nullptr;
+    int                 mmq_big_layout      = -1;
+    int64_t             mmq_big_ne10_padded = 0;
+    // 0o: set while a fused SwiGLU -> MUL_MAT runs: src1 is the (not computed) GLU output, MMQ quantizes
+    // silu(gate)*up from its inputs instead
+    const ggml_tensor * mmq_glu_src1 = nullptr;
     const ggml_tensor * mmq_map_ids = nullptr;
     int64_t mmq_map_ne02 = 0;
     int64_t mmq_map_ne12 = 0;
@@ -1656,6 +1667,7 @@ struct ggml_backend_cuda_context {
         mmq_cache_src1 = nullptr;
         mmq_cache_ids = nullptr;
         mmq_cache_ptr = nullptr;
+        mmq_big_src1 = nullptr;
         mmq_map_ids = nullptr;
         mmq_map_src1 = nullptr;
         mmq_map_dst = nullptr;

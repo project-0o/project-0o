@@ -256,6 +256,9 @@ json result_timings::to_json() const {
     if (draft_n > 0) {
         base["draft_n"] = draft_n;
         base["draft_n_accepted"] = draft_n_accepted;
+        if (draft_n_forced > 0) {
+            base["draft_n_forced"] = draft_n_forced;
+        }
     }
 
     return base;

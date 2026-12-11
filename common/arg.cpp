@@ -758,6 +758,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.speculative.draft.n_max = 7;
     }
 
+    // 0o: --lossy-specdec / --threshold-specdec only change how drafts are accepted
+    if (params.speculative.lossy_n > 0 || params.speculative.threshold_p > 0.0f) {
+        const bool has_spec = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (!has_spec) {
+            throw std::invalid_argument("error: --lossy-specdec and --threshold-specdec need speculative decoding (--specdec FILE)\n");
+        }
+        if (params.speculative.threshold_p > 0.0f && params.speculative.lossy_n == 0) {
+            params.speculative.lossy_n = 1;
+        }
+    }
+
     // 0o: --memory-saver-4bit. only values still at their defaults change. K stays q8_0: a q4_0 K cache
     // raised qwen3-0.6b's KL divergence to 1.35 (PPL 17.3 -> 50.4), a q4_0 V cache only to 0.0105
     // (wikitext-2, 20 x 2048, vs an f16 cache; q8_0/q8_0 0.0026, noise floor 0.0014).
@@ -2744,7 +2756,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--pp-opt"},
         "0o: prompt-processing (prefill) speed optimizations, build-aware.\n"
-        "all builds raise the default -b/-ub to 4096. on the vulkan build,\n"
+        "all builds raise the default -b/-ub to 4096 (on the spark build not\n"
+        "for Hadamard-rotated models such as Bonsai, where that is slower).\n"
+        "on the vulkan build,\n"
         "pre-Turing NVIDIA GPUs (no hardware integer dot product, e.g. Pascal)\n"
         "also opt out of the driver-emulated mmq pipeline (numerically\n"
         "identical, much faster); other GPUs keep it. the p100 (CUDA) and\n"
@@ -4154,6 +4168,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_max_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+    add_opt(common_arg(
+        {"--lossy-specdec"}, "N",
+        "0o: lossy speculative decoding, used together with --specdec. after N tokens produced normally, the next token is the draft model's guess, accepted without the target model's check (1 = up to every other token). faster when drafts are often wrong, but the output is no longer exactly the target model's. tool-call and JSON grammars are still enforced (default: 0 = off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--lossy-specdec must be >= 0");
+            }
+            params.speculative.lossy_n = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOSSY_SPECDEC"));
+    add_opt(common_arg(
+        {"--threshold-specdec"}, "P",
+        "0o: like --lossy-specdec, but the draft's guess is only accepted unchecked when the draft model gives it at least P percent probability; otherwise it is verified as usual. uses --lossy-specdec N as the spacing if given, else 1 (default: 0 = off)",
+        [](common_params & params, const std::string & value) {
+            const float p = std::stof(value);
+            if (p < 0.0f || p > 100.0f) {
+                throw std::invalid_argument("--threshold-specdec must be between 0 and 100");
+            }
+            params.speculative.threshold_p = p;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THRESHOLD_SPECDEC"));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

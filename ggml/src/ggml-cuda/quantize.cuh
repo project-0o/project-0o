@@ -26,6 +26,12 @@ void quantize_mmq_q8_1_cuda(
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// 0o: quantize silu(gate)*up of a split SwiGLU straight from its two inputs (strides in floats)
+void quantize_mmq_q8_1_swiglu_cuda(
+        const float * gate, const float * up, void * vy, ggml_type type_src0,
+        int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t su01, int64_t su02, int64_t su03,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
 // src1 of the few-row MMQ in the layout of the MMA fragments.
 static constexpr int MMQ_FEW_NCOLS       = 8;
 static constexpr int MMQ_FEW_Q8_1_INT4   = 4*WARP_SIZE + 4*4;

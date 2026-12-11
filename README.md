@@ -226,7 +226,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 For OpenAI-compatible clients, set the base URL to `http://HOST:8080/v1`. Reasoning is returned through the API's reasoning fields rather than requiring clients to parse `<think>` tags. Laguna models use bundled official chat templates automatically.
 
+Nanbeige 4.3 GGUFs load directly: the 33B files declare the `llama` architecture, and the smaller looped models such as `Nanbeige/Nanbeige4.3-3B-GGUF` use the `nanbeige` architecture, whose layers run twice (each pass with its own KV cache, so the cache is twice the size of a model with the same layer count).
+
 Reasoning effort can be chosen per request for models whose chat template has a `reasoning_effort` setting (for example Qwen3.8 and Inkling 2): the OpenAI `reasoning_effort` field and the Anthropic `output_config.effort` field (what Claude Code's `/effort` command and `--effort` option send) both work. The level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is mapped to the closest level the model's template knows: Qwen3.8 has `low`, `medium` and `xhigh` (`high` and `max` select `xhigh`), Inkling 2 has all of them. Lower effort means shorter reasoning and faster answers; models without the setting ignore it. An explicit `chat_template_kwargs.reasoning_effort` in the request takes precedence, and a request's effort overrides a `reasoning_effort` set with `--chat-template-kwargs`.
+
+To find out which levels a model offers, read `reasoning_effort_levels` from `GET /props`: the levels its chat template names, lowest first (for example `["low", "medium", "xhigh"]` for Qwen3.8), or an empty list when the template has no `reasoning_effort` setting. The list is a best-effort reading of the template, so a template that names its levels in an unusual way may report fewer of them. The web UI's Reasoning button (next to the model name; under the + button on small screens) shows these levels when a model has at least two of them, and otherwise the general thinking menu.
 
 `--reasoning-loop-prevention` guards against a reasoning model getting stuck repeating itself (for example the same sentence over and over with one word changed, which can happen at high reasoning effort on long problems). While the model reasons, the server watches for a 20-token sequence that repeats 16 times within 2,048 tokens. The first time, it adds a short note to the reasoning telling the model it is going in circles and should move on; reasoning then continues normally. If the model loops again, the reasoning is ended and the model writes its final answer from what it has worked out. Only the reasoning is watched, never the answer, and the thresholds were set from recorded reasoning traces so that lists, tables, and repeated code drafts do not trigger it. It can also be set per request with `"reasoning_loop_prevention": true` or `false`, and the server log shows a warning each time it acts.
 
@@ -329,6 +333,22 @@ Three concurrent requests: 79 t/s in total with the default (7 tokens per step g
 
 Verification batches of 2-8 tokens use dedicated CUDA paths: with the default `q8_0` KV cache, Flash Attention reads the cache directly instead of converting the whole cache to f16 on every step (about 3x faster attention at 40k+ tokens of context), IQ4_XS weights have their own multi-token kernel on Blackwell, and the DFlash2 candidate selection uses a top-k kernel instead of sorting the whole vocabulary.
 
+### Lossy speculative decoding: `--lossy-specdec N` and `--threshold-specdec P`
+
+Both flags are opt-in and work together with `--specdec`. Normally every draft token is checked by the target model and a wrong guess is thrown away, so the output is exactly the target model's. With `--lossy-specdec N`, after N tokens produced normally the next draft token is kept without that check (`1` allows up to every other token). `--threshold-specdec P` keeps such a token only when the draft model gave it at least P percent probability, and otherwise checks it as usual; it uses a spacing of 1 unless `--lossy-specdec` is also given. The target model still has to process every token, because the following tokens depend on it, so the gain comes only from draft guesses that would otherwise have been rejected. Tool-call and JSON grammars are still enforced. The `timings` of a response report how many tokens were kept unchecked as `draft_n_forced`.
+
+Test setup on the DGX Spark: Qwen3.8-27B `-0o-max` with the Q4_0 DFlash2 draft, `-c 786432 -np 3`, temperature 0, thinking off. Speed is the decode rate of one request over three prompts (512 tokens each); quality is accuracy on the first 250 GSM8K test questions (grade-school math word problems; answer checked exactly), run three at a time.
+
+| Setup | Decode, 1 request | 3 requests (total) | GSM8K accuracy | Quality loss | Unchecked tokens |
+| --- | --- | --- | --- | --- | --- |
+| `--specdec` (lossless) | 44.3 t/s | 105.9 t/s | 97.6% | - | 0% |
+| `--lossy-specdec 5` | 50.4 t/s (+14%) | 108.0 t/s (+2%) | 94.4% | -3.2 points | 14.7% |
+| `--lossy-specdec 1` | 51.7 t/s (+17%) | 109.4 t/s (+3%) | 94.8% | -2.8 points | 18.9% |
+| `--threshold-specdec 50` | 50.7 t/s (+14%) | 108.4 t/s (+2%) | 94.8% | -2.8 points | 18.6% |
+| `--threshold-specdec 80` | 47.5 t/s (+7%) | 108.0 t/s (+2%) | 96.4% | -1.2 points | 17.3% |
+
+Against the lossless run, `--lossy-specdec 1` turned 9 correct answers wrong (and 2 wrong ones right), `--threshold-specdec 80` 4 (and 1). With a good draft most tokens are already accepted after checking, so `--lossy-specdec 1` keeps about one token in five unchecked rather than one in two, and the speedup is modest; with several requests in flight there is little to gain. Use these flags when single-request speed matters more than exact output, and prefer `--threshold-specdec 80`.
+
 Speculative decoding needs a GPU on which checking several tokens costs about as much as one. The DGX Spark is such a GPU; the Tesla P100 is not (it has no hardware integer dot product), so run models there without a draft (see [Ternary Bonsai 2.5](#ternary-bonsai-25-and-ptq1_0)).
 
 ## Prompt-processing optimization
@@ -340,6 +360,26 @@ Enables platform-aware prefill optimizations:
 - **P100:** keeps the dequantize + cuBLAS FP16 prefill path and increases default batch sizes.
 - **Spark:** keeps hardware integer-dot kernels and increases default batch sizes.
 - **Vulkan:** increases default batch sizes. On pre-Turing NVIDIA GPUs it also avoids driver-emulated integer-dot matrix multiplication and uses the faster dequantization path; other GPUs keep their normal kernels.
+
+Prefill on a Tesla P100 (t/s, temperature 0, 7.6k-token prompt for Qwen3.5 and 2k for Ternary Bonsai 2.5; mainline llama.cpp with its defaults for comparison):
+
+| Model | `0o-engine-p100` `--pp-opt` | mainline CUDA | `0o-engine-vulkan` `--pp-opt` | mainline Vulkan |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-4B Q4_K_M | 1376 | 882 | 765 | 55 |
+| Qwen3.5-9B Q4_K_M | 861 | 590 | 472 | 34 |
+| Ternary Bonsai 2.5 27B PTQ1_0 | 229 | - | 100 | - |
+
+Prefill on DGX Spark (t/s at 2k / 20k prompt tokens, temperature 0, `-ngl 999 -fa on`; Qwen3.8 with its DFlash2 draft and `-c 786432 -np 3`, the others `-c 65536 -np 1`). Large prefill batches run attention tiles in launch order and matrix-multiply tiles in column slabs, so attention keys/values and activations stay in L2; Bonsai's Hadamard sign flips are applied inside the rotation kernel. Output is unchanged:
+
+| Model | 1.38.0 | 1.40.0 | 1.40.0 `--pp-opt` |
+| --- | --- | --- | --- |
+| Qwen3.8-27B Q4_K_M + DFlash2 Q4_0 | 935 / 870 | 1,018 / 1,007 | 1,038 / 1,024 |
+| Qwen4-35B-A3B UD-Q4_K_M (MTP) | - | 1,722 / 1,714 | 1,990 / 1,970 |
+| Qwen3.5-9B Q4_K_M | - | 2,686 / 2,668 | 3,065 / 3,042 |
+| Qwen3.5-4B Q4_K_M | - | 4,651 / 4,460 | 4,838 / 4,710 |
+| Ternary Bonsai 2.5 27B PTQ1_0 | - | 1,007 / 964 | 999 / 964 |
+
+On the Spark, `--pp-opt` keeps the default batch sizes for Hadamard-rotated models such as Bonsai, where larger batches are slower.
 
 ```bash
 ./0o-engine-p100 -m model.gguf -ngl 999 --pp-opt
@@ -369,6 +409,8 @@ They are used automatically, per GPU generation, only for the types where they m
 | Pascal (e.g. Tesla P100) | Q4_K, MXFP4, IQ4_XS, NVFP4 |
 | Blackwell (e.g. DGX Spark) | Q4_K, Q4_0, Q6_K |
 | others | none (not measured yet) |
+
+On the Tesla P100 (GP100), single-token decode of Q4_K, Q5_K, Q6_K and PTQ1_0 weights runs in FP16 instead: GP100 does FP16 arithmetic at twice its FP32 rate but has no hardware integer dot product. The activation is converted once per input to FP16, normalized per 32 values (128 for PTQ1_0), with exact FP32 sums, which is more precise than the default 8-bit activations, and each warp streams weight rows contiguously. Q4_K/Q5_K matrices reach about 500 GB/s and Q6_K about 465 GB/s of the P100's ~605 GB/s; PTQ1_0 is limited by unpacking its trits (about 310 GB/s). Decode: Qwen3.5-9B Q4_K_M 41.4 -> 62.7 t/s, Ternary Bonsai 2.5 27B 24.4 -> 32.0 t/s. Other Pascal GPUs run FP16 at a small fraction of the FP32 rate and keep the kernels above. `OO_GP100_FP16=0` turns the FP16 path off. On Turing and newer GPUs, PTQ1_0 single-token decode spreads each row over two warps (DGX Spark, Bonsai 2.5: 33.5 -> 35.4 t/s).
 
 `--custom-Q4-kernels` uses them for every supported type on any NVIDIA GPU (for testing), `--no-custom-Q4-kernels` never uses them. Prefill and non-CUDA backends always use the default implementations.
 
@@ -434,8 +476,8 @@ With CUDA, attention reads the q4_0 V cache directly in both single-token decode
 
 Project 0o supports PrismML's group-128 ternary `PTQ1_0` format (GGML tensor type 143, 1.75 bits per weight) on DGX Spark, P100, generic Vulkan, and both x86-64 CPU builds. Use the publisher's pre-packed GGUF, which contains the Hadamard metadata Bonsai needs, or convert their Q2_0/BF16 release with `--bonsai-quant` (below).
 
-- **P100 (CUDA):** a dedicated decode kernel for GPUs without DP4A, and the 1024-wide Hadamard rotation runs as a fast transform; prompt processing uses dequantize + cuBLAS.
-- **DGX Spark:** CUDA MMVQ decode and MMQ prompt processing.
+- **P100 (CUDA):** an FP16 decode kernel (see [Custom 4-bit decode kernels](#custom-4-bit-decode-kernels)), and the 1024-wide Hadamard rotation runs as a fast transform that also applies the sign flips; prompt processing uses dequantize + cuBLAS.
+- **DGX Spark:** a PTQ1_0 decode kernel with two warps per row, and MMQ prompt processing.
 - **Vulkan:** a dedicated PTQ1_0 matrix-vector shader plus batched matmul and dequant kernels.
 - **CPU:** the reference CPU dot product.
 
@@ -463,11 +505,11 @@ Measured decode / prompt-processing speed without speculative decoding:
 
 | Hardware | Build | Decode | Prefill |
 | --- | --- | --- | --- |
-| Tesla P100 16 GB | `0o-engine-p100` (CUDA) | 23 t/s | 204 t/s |
+| Tesla P100 16 GB | `0o-engine-p100` (CUDA) | 32 t/s | 208 t/s |
 | Tesla P100 16 GB | `0o-engine-vulkan` | 10.5 t/s | 85 t/s |
-| DGX Spark | `0o-engine-spark` | 33 t/s | 842 t/s |
+| DGX Spark | `0o-engine-spark` | 35.5 t/s | 993 t/s |
 
-On the P100, run Bonsai without a draft. A DFlash2 draft makes it about three times slower (7.6 t/s with the Q4_0 draft and 7 draft tokens, 22.5 t/s without). The P100 has no hardware integer dot product, so its quantized matrix products are limited by arithmetic, not memory bandwidth: checking 8 drafted tokens costs 8.4 times one token (2 tokens already cost 2.4 times), while on the DGX Spark 8 tokens cost about the same as one. Speculative decoding only pays off on GPUs where verification is close to free. This applies to other quantized models on Pascal GPUs too.
+On the P100, run Bonsai without a draft. A DFlash2 draft made it about three times slower when last measured (7.6 t/s with the Q4_0 draft and 7 draft tokens, 22.5 t/s without, before the FP16 decode kernel). The P100 has no hardware integer dot product, so its quantized matrix products are limited by arithmetic, not memory bandwidth: checking 8 drafted tokens costs 8.4 times one token (2 tokens already cost 2.4 times), while on the DGX Spark 8 tokens cost about the same as one. Speculative decoding only pays off on GPUs where verification is close to free. This applies to other quantized models on Pascal GPUs too.
 
 Only 16 of the 64 layers keep a KV cache, so context is cheap: about 1.2 GB per 32k tokens with the default q8_0 cache. On a 16 GB P100 (peak memory after a request, `-b 512 -ub 512`): no draft 6.3 GB at 8k and 10.9 GB at 128k, so 128k is comfortable and about 192k fits; with a Q4_K_M draft 13.2 GB at 128k; with a Q8_0 draft 14.1 GB at 128k; with a BF16 draft 13.1 GB at 64k. The model's maximum context is 262144.
 
@@ -634,7 +676,7 @@ Packages are written under `OO_STAGE_DIR/VERSION/` (default `stage/VERSION/` nex
 
 ## Efficiency comparisons
 
-Quick single-sample measurements. Decode used 128 generated tokens; the four-request column is aggregate throughput. Prefill used uncached raw prompts and one generated token. The initial runs used 2,041 and 20,001 prompt tokens with wall-clock timing. The follow-up 0o/mainline prefill runs, and the follow-up Qwen3.8 decode, used exactly 2,000 and 20,000 prompt tokens with engine-reported timings. All engines used temperature 0. Other processes were running on the test machines, so treat small differences as indicative rather than statistical. `llama.cpp mainline` means commit `76f46ad29d61fd8c1401e8221842934bf62a6064`. 0o was version 1.35.0 in the initial runs and 1.36.0 in the follow-up runs. vLLM was 0.34.0 with vllm-gguf-plugin 0.0.5; SGLang was 1.0.0.
+Quick measurements. Decode used 128 generated tokens; the four-request column is aggregate throughput (the sum of the four concurrent requests' decode rates). Prefill used uncached raw prompts and one generated token. The initial runs used 2,041 and 20,001 prompt tokens with wall-clock timing. The follow-up 0o/mainline prefill runs, and the follow-up Qwen3.8 decode, used exactly 2,000 and 20,000 prompt tokens with engine-reported timings. All engines used temperature 0. Other processes were running on the test machines, so treat small differences as indicative rather than statistical. `llama.cpp mainline` means commit `76f46ad29d61fd8c1401e8221842934bf62a6064`. The 0o rows were re-measured with 0o 1.41.0 using the same commands (exactly 2,000 and 20,000 prompt tokens, engine-reported timings, decode rates averaged over two runs); the other engines' rows are from the earlier runs. vLLM was 0.34.0 with vllm-gguf-plugin 0.0.5; SGLang was 1.0.0.
 
 Commands below show the arguments used; `HOST`, the port and the model paths are placeholders. All GGUF comparisons used the same model file per model, except Bonsai (PTQ1_0 for 0o, Q2_0 for mainline). 0o used `--pp-opt` on Spark and `--pp-opt-4bit` on P100. vLLM and SGLang required temporary Qwen3.5 GGUF naming/loader compatibility fixes and dequantized token embeddings; the remaining linear weights stayed Q4_K_M. The workloads were text-only. On the P100 only about 5 GB of VRAM was available: 4B ran fully on GPU with separate decode/prefill launches, while 9B used 24 of 32 layers on GPU in both engines. Mainline used its Vulkan backend on the P100; 0o used CUDA.
 
@@ -642,7 +684,7 @@ Commands below show the arguments used; `HOST`, the port and the model paths are
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 60.0 | 211.0 | 3940.1 | 3732.1 |
+| 0o | 63.9 | 223.8 | 4716.1 | 4728.8 |
 | llama.cpp mainline | 63.4 | 198.3 | 3785.0 | 3440.3 |
 | vLLM | 48.5 | 162.0 | 488.1 | 478.0 |
 
@@ -661,7 +703,7 @@ vllm serve models/Qwen3.5-4B-Q4_K_M.gguf --tokenizer Qwen/Qwen3.5-4B --hf-config
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 40.3 | 145.0 | 2728.9 | 2454.9 |
+| 0o | 39.9 | 146.5 | 2945.1 | 3060.6 |
 | llama.cpp mainline | 38.3 | 127.6 | 2527.9 | 2341.0 |
 | vLLM | 32.2 | 72.6 | 243.7 | 242.3 |
 
@@ -680,7 +722,7 @@ vllm serve models/Qwen3.5-9B-Q4_K_M.gguf --tokenizer Qwen/Qwen3.5-9B --hf-config
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 64.5 | 120.2 | 1044.0 | 1010.2 |
+| 0o | 74.4 | 117.9 | 1228.2 | 1153.2 |
 | llama.cpp mainline Vulkan | 7.4 | 18.5 | 61.8 | 41.2 |
 
 Commands used:
@@ -700,7 +742,8 @@ llama-server -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -b 
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 12.2 | 28.2 | 390.5 | 376.8 |
+| 0o | 13.4 | 28.1 | 415.1 | 394.9 |
+| 0o, all 32 layers on GPU | 62.2 | 72.1 | 829.0 | 735.0 |
 | llama.cpp mainline Vulkan | 6.3 | 14.9 | 36.5 | 28.1 |
 
 Commands used:
@@ -710,6 +753,9 @@ Commands used:
 ./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 4 --pp-opt-4bit -b 512 -ub 512 --host HOST --port 8080
 # 0o - prefill
 ./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 1 --pp-opt-4bit -b 512 -ub 512 --prefill-share 1 --host HOST --port 8080
+# 0o - all 32 layers on GPU (full card; mainline was not measured this way)
+./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 4 --pp-opt-4bit --host HOST --port 8080
+./0o-engine-p100 -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 --pp-opt-4bit --prefill-share 1 --host HOST --port 8080
 # llama.cpp mainline (Vulkan build) - decode
 llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 4 -b 4096 -ub 4096 -ctk q4_0 -ctv q4_0 --host HOST --port 8080
 # llama.cpp mainline (Vulkan build) - prefill
@@ -720,7 +766,7 @@ llama-server -m models/Qwen3.5-9B-Q4_K_M.gguf -ngl 24 -fa on -c 20480 -np 1 -b 4
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o - PTQ1_0 | 34.1 | n/a | 488.5 | 482.3 |
+| 0o - PTQ1_0 | 35.5 | n/a | 993.3 | 954.4 |
 | llama.cpp mainline - Q2_0 | 9.5 | n/a | 10.7 | 10.5 |
 
 Commands used:
@@ -740,7 +786,7 @@ llama-cli -m models/Ternary-Bonsai-2.5-27B-Q2_0.gguf -ngl 999 -fa on -c 20480 -b
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 13.0 | n/a | 916.9 | 786.1 |
+| 0o | 13.0 | n/a | 985.3 | 990.3 |
 | llama.cpp mainline | 12.8 | n/a | 842.9 | 733.1 |
 | vLLM | 8.8 | n/a | 98.6 | 97.9 |
 | SGLang | 9.2 | n/a | 98.9 | 100.1 |
@@ -764,15 +810,15 @@ Percentage difference is `100 x (0o throughput / comparison-engine throughput - 
 
 | Model and hardware | Compared with | Decode, 1 request | Decode, 4 requests | Prefill 2k | Prefill 20k |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Spark Qwen3.5-4B | mainline | -5.4% | +6.4% | +4.1% | +8.5% |
-| Spark Qwen3.5-4B | vLLM | +23.7% | +30.2% | +707.2% | +680.8% |
-| Spark Qwen3.5-9B | mainline | +5.2% | +13.6% | +8.0% | +4.9% |
-| Spark Qwen3.5-9B | vLLM | +25.2% | +99.7% | +1019.8% | +913.2% |
-| P100 Qwen3.5-4B | mainline Vulkan | +771.6% | +549.7% | +1589.3% | +2351.9% |
-| P100 Qwen3.5-9B | mainline Vulkan | +93.7% | +89.3% | +969.9% | +1240.9% |
-| Bonsai 2.5 | mainline Q2_0 | +258.9% | n/a | +4465.4% | +4493.3% |
-| Qwen3.8-27B | mainline | +1.9% | n/a | +8.8% | +7.2% |
-| Qwen3.8-27B | vLLM | +47.8% | n/a | +830.0% | +703.0% |
-| Qwen3.8-27B | SGLang | +41.4% | n/a | +827.1% | +685.3% |
+| Spark Qwen3.5-4B | mainline | +0.8% | +12.9% | +24.6% | +37.5% |
+| Spark Qwen3.5-4B | vLLM | +31.8% | +38.1% | +866.2% | +889.3% |
+| Spark Qwen3.5-9B | mainline | +4.2% | +14.8% | +16.5% | +30.7% |
+| Spark Qwen3.5-9B | vLLM | +23.9% | +101.8% | +1108.5% | +1163.1% |
+| P100 Qwen3.5-4B | mainline Vulkan | +905.4% | +537.3% | +1887.4% | +2699.0% |
+| P100 Qwen3.5-9B | mainline Vulkan | +112.7% | +88.6% | +1037.3% | +1305.3% |
+| Bonsai 2.5 | mainline Q2_0 | +273.7% | n/a | +9183.2% | +8989.5% |
+| Qwen3.8-27B | mainline | +1.6% | n/a | +16.9% | +35.1% |
+| Qwen3.8-27B | vLLM | +47.7% | n/a | +899.3% | +911.5% |
+| Qwen3.8-27B | SGLang | +41.3% | n/a | +896.3% | +889.3% |
 
 Mainline Q2_0 Bonsai produced malformed text in both 4096- and 512-token batch checks. Its Bonsai figures above are therefore throughput-only and are not a quality-equivalent comparison. The mainline CLI was used because the current server parser rejected that output with HTTP 500.

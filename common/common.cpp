@@ -1287,6 +1287,26 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    // 0o: --pp-opt raises the batch sizes, which pays off on Blackwell for every model measured except those with
+    // Hadamard-rotated matmul inputs (PrismML Bonsai): each of their matmuls adds sign/FWHT/scale passes over the
+    // activations, which leave L2 at large batches (Bonsai 2.5 27B 2k/20k prefill: 1004/965 t/s at -ub 512,
+    // 960-975/930-951 at 4096, ~900 at 1024 and 2048). keep the defaults there.
+    if (params.pp_opt && (params.pp_opt_def_ubatch > 0 || params.pp_opt_def_batch > 0)) {
+        char buf[64];
+        if (llama_model_meta_val_str(model, "prism.hadamard.version", buf, sizeof(buf)) >= 0) {
+            if (params.pp_opt_def_batch > 0) {
+                params.n_batch = params.pp_opt_def_batch;
+                cparams.n_batch = params.n_batch;
+            }
+            if (params.pp_opt_def_ubatch > 0) {
+                params.n_ubatch = params.pp_opt_def_ubatch;
+                cparams.n_ubatch = params.n_ubatch;
+            }
+            COM_INF("pp-opt: Hadamard-rotated model, keeping batch %d/%d (larger batches measured slower)\n",
+                    params.n_batch, params.n_ubatch);
+        }
+    }
+
     if (model_only) {
         return;
     }
@@ -1852,11 +1872,14 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 #ifdef OO_SPARK_BUILD
         // DGX Spark GB10: int-dot is real hardware here, so mmq stays ON
         // (the Vulkan build's mmq skip is a P100 workaround). prefill on
-        // Blackwell benefits from bigger physical batches.
+        // Blackwell benefits from bigger physical batches (see the model check
+        // after loading for the exception).
         if (params.n_batch == 2048) { // untouched default
+            params.pp_opt_def_batch = params.n_batch;
             params.n_batch = 4096;
         }
         if (params.n_ubatch == 512) { // untouched default
+            params.pp_opt_def_ubatch = params.n_ubatch;
             params.n_ubatch = 4096;
         }
         LOG_INF("pp-opt (blackwell): prompt-processing optimizations enabled (batch %d/%d, hardware int-dot mmq kept)\n",

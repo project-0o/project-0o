@@ -904,6 +904,23 @@ static void handle_media(
 // 0o: the template's name for a requested reasoning effort level, or "" when the template has no
 // reasoning_effort variable or no matching level. Templates name their levels differently (Qwen3.8:
 // low/medium/xhigh, Inkling 2: none..max), so the closest level that appears quoted in the template is used.
+static bool template_quotes(const std::string & src, const std::string & name) {
+    return src.find("'" + name + "'") != std::string::npos || src.find("\"" + name + "\"") != std::string::npos;
+}
+
+std::vector<std::string> template_reasoning_effort_levels(const std::string & src) {
+    std::vector<std::string> levels;
+    if (src.find("reasoning_effort") == std::string::npos) {
+        return levels;
+    }
+    for (const char * name : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        if (template_quotes(src, name)) {
+            levels.push_back(name);
+        }
+    }
+    return levels;
+}
+
 static std::string template_reasoning_effort(const std::string & src, const std::string & level) {
     if (src.find("reasoning_effort") == std::string::npos) {
         return "";
@@ -922,7 +939,7 @@ static std::string template_reasoning_effort(const std::string & src, const std:
         return "";
     }
     for (const auto & name : it->second) {
-        if (src.find("'" + name + "'") != std::string::npos || src.find("\"" + name + "\"") != std::string::npos) {
+        if (template_quotes(src, name)) {
             return name;
         }
     }

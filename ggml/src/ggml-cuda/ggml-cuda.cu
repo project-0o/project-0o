@@ -706,6 +706,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
     mmq_cache_reset();
+    if (mmq_big_ptr != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(mmq_big_ptr));
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -1811,6 +1815,30 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     return use_mul_mat_vec_q;
+}
+
+// 0o: true when ggml_cuda_mul_mat below would run this dense matmul through ggml_cuda_mul_mat_q (keep in sync)
+static bool ggml_cuda_mul_mat_uses_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int64_t ne11  = src1->ne[1];
+    if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11) ||
+        ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    if (use_mmq_few || ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return false;
+    }
+    return ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -3163,6 +3191,74 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+
+    // 0o: split SwiGLU -> MUL_MAT (prefill FFN down projection): MMQ quantizes silu(gate)*up straight from the
+    // gate and up projections, so the GLU output is never written and read back. same values as unfused
+    if (node->op == GGML_OP_GLU && i + 1 < cgraph->n_nodes && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
+        static const bool oo_disable = getenv("OO_DISABLE_GLU_MMQ_FUSION") != nullptr;
+        ggml_tensor * mm   = cgraph->nodes[i + 1];
+        const ggml_tensor * gate = node->src[0];
+        const ggml_tensor * up   = node->src[1];
+        if (!oo_disable && mm->op == GGML_OP_MUL_MAT && mm->src[1] == node && gate && up &&
+                ggml_get_op_params_i32(node, 1) == 0 && // not swapped
+                node->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(gate, node) && ggml_are_same_shape(up, node) &&
+                gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) && ggml_is_contiguous(node) &&
+                node->ne[0] % 4 == 0 && gate->nb[1] % 16 == 0 && up->nb[1] % 16 == 0 &&
+                ((uintptr_t) gate->data) % 16 == 0 && ((uintptr_t) up->data) % 16 == 0 &&
+                // ggml_can_fuse also requires equal shapes, which a matmul never has: check the rest directly
+                (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                ggml_node_has_n_uses(cgraph, i, 1) &&
+                ggml_cuda_mul_mat_uses_mmq(*cuda_ctx, mm->src[0], node, mm)) {
+            cuda_ctx->mmq_glu_src1 = node;
+            ggml_cuda_mul_mat_q(*cuda_ctx, mm->src[0], node, nullptr, mm);
+            cuda_ctx->mmq_glu_src1 = nullptr;
+            return 1;
+        }
+    }
+
+    // 0o: x*signs -> (reshape) -> Hadamard MUL_MAT (PrismML Bonsai input rotations): the FWHT kernel applies the
+    // signs while loading x, so the signed copy is never written and read back. same values as unfused
+    if (node->op == GGML_OP_MUL && node->type == GGML_TYPE_F32 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_node_has_n_uses(cgraph, i, 1)) {
+        static const bool oo_disable = getenv("OO_DISABLE_FWHT_SIGN_FUSION") != nullptr;
+        const ggml_tensor * x     = node->src[0];
+        const ggml_tensor * signs = node->src[1];
+        int j = i + 1;
+        bool views_ok = true;
+        // (ggml_node_has_n_uses rejects every view; a view used once whose source is used once is private)
+        while (j < cgraph->n_nodes && j <= i + 3 &&
+                (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW)) {
+            const ggml_tensor * v = cgraph->nodes[j];
+            views_ok = views_ok && v->view_src == node && v->data == node->data && ggml_node_get_use_count(cgraph, j) == 1 &&
+                !(v->flags & GGML_TENSOR_FLAG_OUTPUT);
+            ++j;
+        }
+        ggml_tensor * mm = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        if (!oo_disable && views_ok && mm && mm->op == GGML_OP_MUL_MAT && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+                (mm->src[1] == node || (mm->src[1]->view_src == node && mm->src[1]->data == node->data)) &&
+                (j == i + 1 || mm->src[1] == cgraph->nodes[j - 1]) &&
+                x && signs && x->type == GGML_TYPE_F32 && signs->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(node) && ggml_is_contiguous(signs) &&
+                ggml_are_same_shape(x, node) && signs->ne[0] == x->ne[0] && ggml_nrows(signs) == 1 &&
+                ggml_is_contiguous(mm->src[1]) && ggml_nelements(mm->src[1]) == ggml_nelements(node)) {
+            // x is dead after the MUL in the allocator's view, so the matmul output may reuse its memory. reading x
+            // in place is fine (each warp loads its whole row before writing it); a partial overlap is a race
+            const char * xb = (const char *) x->data;
+            const char * db = (const char *) mm->data;
+            const bool overlap = xb < db + ggml_nbytes(mm) && db < xb + ggml_nbytes(x);
+            if (overlap && xb != db) {
+                return 0;
+            }
+            ggml_tensor src1 = *mm->src[1];
+            src1.data = x->data;
+            if (ggml_cuda_op_fwht(*cuda_ctx, &src1, mm, (const float *) signs->data, signs->ne[0])) {
+                return j - i;
+            }
+        }
+    }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {

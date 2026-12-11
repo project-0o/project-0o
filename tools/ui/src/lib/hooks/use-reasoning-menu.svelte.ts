@@ -18,6 +18,8 @@ export interface UseReasoningMenuReturn {
 	readonly modelSupportsThinking: boolean;
 	readonly thinkingEnabled: boolean;
 	readonly currentEffort: ReasoningEffort;
+	/** display label of the current effort (template level names prettified) */
+	readonly currentLabel: string;
 	readonly levels: ReasoningEffortLevel[];
 	isSelected(level: ReasoningEffortLevel): boolean;
 	tokenLabel(level: ReasoningEffortLevel): string | null;
@@ -62,6 +64,26 @@ export function useReasoningMenu(): UseReasoningMenuReturn {
 	const thinkingEnabled = $derived(conversationsStore.getThinkingEnabled());
 	const currentEffort = $derived(conversationsStore.getReasoningEffort());
 
+	// 0o: when the chat template names its own reasoning_effort levels, offer those instead of
+	// the generic token-budget levels
+	const levels = $derived.by((): ReasoningEffortLevel[] => {
+		loadedModelIds();
+		propsCacheVersion();
+
+		const modelId = isRouterMode() ? modelsStore.selectedModelName || conversationModel : null;
+		const templateLevels = modelsStore.getReasoningEffortLevels(modelId);
+		if (templateLevels.length === 0) return REASONING_EFFORT_LEVELS;
+
+		return [
+			REASONING_EFFORT_LEVELS[0],
+			...templateLevels.map((name) => ({
+				value: name,
+				label: templateEffortLabel(name),
+				templateLevel: true
+			}))
+		];
+	});
+
 	return {
 		get modelSupportsThinking() {
 			return modelSupportsThinking;
@@ -72,15 +94,18 @@ export function useReasoningMenu(): UseReasoningMenuReturn {
 		get currentEffort() {
 			return currentEffort;
 		},
+		get currentLabel() {
+			return templateEffortLabel(currentEffort);
+		},
 		get levels() {
-			return REASONING_EFFORT_LEVELS;
+			return levels;
 		},
 		isSelected(level: ReasoningEffortLevel): boolean {
 			if (level.isOff) return !thinkingEnabled;
 			return thinkingEnabled && currentEffort === level.value;
 		},
 		tokenLabel(level: ReasoningEffortLevel): string | null {
-			if (level.isOff) return null;
+			if (level.isOff || level.templateLevel) return null;
 			const tokens = REASONING_EFFORT_TOKENS[level.value];
 			return tokens === -1 ? 'Unlimited' : `Max ${tokens.toLocaleString()} tokens`;
 		},
@@ -93,4 +118,10 @@ export function useReasoningMenu(): UseReasoningMenuReturn {
 			conversationsStore.setReasoningEffort(level.value as ReasoningEffort);
 		}
 	};
+}
+
+const TEMPLATE_EFFORT_LABELS: Record<string, string> = { xhigh: 'Extra high' };
+
+function templateEffortLabel(name: string): string {
+	return TEMPLATE_EFFORT_LABELS[name] ?? name.charAt(0).toUpperCase() + name.slice(1);
 }

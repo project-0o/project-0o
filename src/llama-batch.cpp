@@ -756,8 +756,17 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const int64_t n_embd_all = batch.embd ? (int64_t) n_tokens*n_embd : 0;
     const int64_t n_pos_all  =              (int64_t) n_tokens*n_pos_per_embd;
 
+    // 0o: rows taken in order from one contiguous range of the input batch are used in place: no copy of
+    // the embeddings (the DFlash draft's prompt injection passes up to 2048 x 25600 floats per call, and the
+    // copy plus the upload from that pageable copy cost ~1 s per 20k-token prompt). the input batch outlives
+    // the decode/encode call that consumes the ubatch
+    bool embd_in_place = batch.embd != nullptr;
+    for (size_t i = 1; embd_in_place && i < idxs.size(); ++i) {
+        embd_in_place = idxs[i] == idxs[0] + (int32_t) i;
+    }
+
     udata->token     .resize(n_tokens);
-    udata->embd      .resize(n_embd_all);
+    udata->embd      .resize(embd_in_place ? 0 : n_embd_all);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
     udata->seq_id    .resize(n_tokens);
@@ -774,7 +783,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (batch.embd) {
+        if (batch.embd && !embd_in_place) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -824,7 +833,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ batch.token ? udata->token.data() : nullptr,
-        /*.embd         =*/ batch.embd ? udata->embd.data() : nullptr,
+        /*.embd         =*/ batch.embd ? (embd_in_place ? batch.embd + (int64_t) idxs[0]*n_embd : udata->embd.data()) : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
         /*.seq_id       =*/ udata->seq_id.data(),

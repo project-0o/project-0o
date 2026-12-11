@@ -167,6 +167,228 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+// 0o: staged variant of the sequential kernel for long token runs (prefill chunks).
+// The per-warp kernel re-reads the full k/q rows for every column warp, and at
+// typical occupancy the global-load latency of those reads dominates (measured
+// ~2.3x of the kernel time on P100-class GPUs without integer dot products).
+// Here k/q/v/g/beta for a batch of G tokens are staged into shared memory by the
+// whole block (one burst of independent loads, no redundancy), the batch is
+// computed from shared memory, and the staging latency is amortized over G tokens
+// with two barriers per batch. The per-column arithmetic is identical to
+// gated_delta_net_cuda (same FMA/SHFL order, same expf inputs), so results are
+// bitwise equal. Only used for !KDA with n_tokens >= 16; G = 4 measured fastest.
+template <int S_v, bool keep_rs_t>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+gated_delta_net_staged_cuda(const float * q,
+                                     const float * k,
+                                     const float * v,
+                                     const float * g,
+                                     const float * beta,
+                                     const float * curr_state,
+                                     float *       dst,
+                                     float *       state,
+                                     int64_t       H,
+                                     int64_t       n_tokens,
+                                     int64_t       n_seqs,
+                                     int64_t       sq1,
+                                     int64_t       sq2,
+                                     int64_t       sq3,
+                                     int64_t       sv1,
+                                     int64_t       sv2,
+                                     int64_t       sv3,
+                                     int64_t       sb1,
+                                     int64_t       sb2,
+                                     int64_t       sb3,
+                                     const uint3   neqk1_magic,
+                                     const uint3   rq3_magic,
+                                     float         scale,
+                                     int64_t       state_slot_stride,
+                                     int           K) {
+    constexpr int  G  = 4;
+    constexpr int  NW = 4;   // column warps per block; launch_gated_delta_net_staged uses num_warps = NW
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
+    const int      tid      = threadIdx.y * blockDim.x + lane;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+
+    const int64_t state_in_offset  = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    const int64_t state_out_offset = (sequence * H + h_idx) * S_v * S_v;
+    state += state_out_offset;
+    curr_state += state_in_offset + col * S_v;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
+    constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
+    float         s_shard[rows_per_lane];
+    // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
+
+    __shared__ float sK[G][S_v];
+    __shared__ float sQ[G][S_v];
+    __shared__ float sV[G][NW];
+    __shared__ float sGg[G];
+    __shared__ float sBb[G];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const int i = r * warp_size + lane;
+        s_shard[r]  = curr_state[i];
+    }
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += G) {
+        const int gb = (int) min((int64_t) G, n_tokens - t0);
+
+        const float * k_base = k + iq3 * sq3 + t0 * sq2 + iq1 * sq1;
+        const float * q_base = q + iq3 * sq3 + t0 * sq2 + iq1 * sq1;
+        const float * v_base = v + sequence * sv3 + t0 * sv2 + h_idx * sv1;
+        const int64_t gb_off = sequence * sb3 + t0 * sb2 + h_idx * sb1;
+
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            if (i < gb && tid < S_v) {
+                sK[i][tid] = k_base[i * sq2 + tid];
+                sQ[i][tid] = q_base[i * sq2 + tid];
+            }
+        }
+        if (tid < gb * NW) {
+            const int i = tid / NW;
+            const int w = tid % NW;
+            sV[i][w] = v_base[i * sv2 + (int) blockIdx.z * NW + w];
+        }
+        if (tid < gb) {
+            sGg[tid] = expf(g[gb_off + tid * sb2]);
+            sBb[tid] = beta[gb_off + tid * sb2];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            if (i >= gb) {
+                break;
+            }
+            const float g_val    = sGg[i];
+            const float beta_val = sBb[i];
+            const float v_col    = sV[i][threadIdx.y];
+
+            float k_reg[rows_per_lane];
+            float q_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i2 = r * warp_size + lane;
+                k_reg[r] = sK[i][i2];
+                q_reg[r] = sQ[i][i2];
+            }
+
+            // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += s_shard[r] * k_reg[r];
+            }
+            float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+
+            // delta[col] = (v[col] - g * kv[col]) * beta
+            float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+            // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
+            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+
+            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+
+            if (lane == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+            attn_data += S_v * H;
+
+            if constexpr (keep_rs_t) {
+                // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
+                const int target_slot = (int) n_tokens - 1 - (int) (t0 + i);
+                if (target_slot >= 0 && target_slot < K) {
+                    float * snap_state = state + target_slot * state_slot_stride;
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        const int i2 = r * warp_size + lane;
+                        snap_state[col * S_v + i2] = s_shard[r];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (!keep_rs_t) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i          = r * warp_size + lane;
+            state[col * S_v + i] = s_shard[r];
+        }
+    }
+}
+
+template <bool keep_rs_t>
+static void launch_gated_delta_net_staged(
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const float * s_d,
+        float * dst_d, float * state_d,
+        int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1,   int64_t sq2, int64_t sq3,
+        int64_t sv1,   int64_t sv2, int64_t sv3,
+        int64_t sb1,   int64_t sb2, int64_t sb3,
+        int64_t neqk1, int64_t rq3,
+        float scale, int64_t state_slot_stride, int K, cudaStream_t stream) {
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int num_warps = 4;
+    GGML_ASSERT(num_warps == 4);   // the staged kernel stages v for NW = 4 column warps
+    dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
+    dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+
+    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    const uint3 rq3_magic   = init_fastdiv_values(rq3);
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+    switch (S_v) {
+        case 16:
+            ggml_cuda_kernel_launch(gated_delta_net_staged_cuda<16, keep_rs_t>, launch_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+            break;
+        case 32:
+            ggml_cuda_kernel_launch(gated_delta_net_staged_cuda<32, keep_rs_t>, launch_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+            break;
+        case 64:
+            ggml_cuda_kernel_launch(gated_delta_net_staged_cuda<64, keep_rs_t>, launch_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+            break;
+        case 128:
+            ggml_cuda_kernel_launch(gated_delta_net_staged_cuda<128, keep_rs_t>, launch_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+            break;
+    }
+}
+
 template <bool KDA, bool keep_rs_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -338,7 +560,22 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
         }
     } else {
-        if (keep_rs) {
+        // 0o: staged kernel for long runs (prefill chunks): bitwise-identical to the
+        // sequential kernel, ~2.3x faster where the sequential kernel is load-latency
+        // bound (measured on P100). Short runs (decode, verify batches) keep the
+        // sequential kernel, which has no barriers. GGML_CUDA_GDN_STAGED=0 disables.
+        static const bool use_staged = getenv("GGML_CUDA_GDN_STAGED") == nullptr || atoi(getenv("GGML_CUDA_GDN_STAGED")) != 0;
+        if (use_staged && n_tokens >= 16) {
+            if (keep_rs) {
+                launch_gated_delta_net_staged<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+            } else {
+                launch_gated_delta_net_staged<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+            }
+        } else if (keep_rs) {
             launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);

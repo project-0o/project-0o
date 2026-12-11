@@ -913,6 +913,22 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 }
 
 
+// 0o: with swz = G > 0 (single channel/sample, one CUDA block per tile) the tiles are visited in column slabs of G
+// tiles: all row tiles of slab 0, then slab 1, ... instead of all column tiles of row tile 0 first. concurrent blocks
+// then share one slab of activations in L2 while the weights stream; with thousands of columns the activations no
+// longer fit in L2 and were re-read from DRAM for every row tile. each tile is computed exactly as before.
+static __device__ __forceinline__ void mmq_tile_swizzle(int & it, int & jt, const int nty, const int ntx, const int swz) {
+    if (swz <= 0) {
+        return;
+    }
+    const int t   = it*ntx + jt;
+    const int g   = t / (swz*nty);
+    const int r   = t - g*(swz*nty);
+    const int gw  = min(swz, ntx - g*swz);
+    it = r / gw;
+    jt = g*swz + (r - it*gw);
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 template <ggml_type type, int J, bool fallback>
@@ -923,7 +939,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, const int swz = 0) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
@@ -1025,14 +1041,15 @@ static __global__ void mul_mat_q(
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
         int tmp = fastdiv(kbc, blocks_per_ne00);
         uint2 tmp2 = fast_div_modulo(tmp, ntx);
-        const int jt = tmp2.y;
+        int jt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nchannels_y);
         const int zt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nsamples_y);
         const int wt = tmp2.y;
-        const int it = tmp2.x;
+        int it = tmp2.x;
+        mmq_tile_swizzle(it, jt, nty, ntx.z, swz);
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1099,14 +1116,15 @@ static __global__ void mul_mat_q(
 
     int tmp = fastdiv(kbc, blocks_per_ne00);
     uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
+    int jt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nchannels_y);
     const int zt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nsamples_y);
     const int wt = tmp2.y;
-    const int it = tmp2.x;
+    int it = tmp2.x;
+    mmq_tile_swizzle(it, jt, nty, ntx.z, swz);
 
     // Defaults for regular matrix multiplication:
     int col_low    = 0;
@@ -1364,6 +1382,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
+    // 0o: one block per tile and thousands of columns: visit the tiles in column slabs of 512 (mmq_tile_swizzle) so
+    // the activations stay in L2. IQ4_XS at 4096 columns: 17408x5120 11.0 -> 9.35 ms, 5120x17408 12.0 -> 10.4 ms (GB10).
+    // OO_MMQ_NO_SWIZZLE disables it (A/B).
+    static const bool oo_no_swizzle = getenv("OO_MMQ_NO_SWIZZLE") != nullptr;
+    const int swz_g = std::max(1, 512 / J);
+    const int swz = !oo_no_swizzle && int(block_nums_stream_k.x) == ntiles_dst && args.ids_dst == nullptr && ntzw == 1 &&
+        ntx > 2*swz_g ? swz_g : 0;
+
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
     if (fixup_needed) {
@@ -1378,7 +1404,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+         ntx_fd, swz);
 
     if (!fixup_needed) {
         return;

@@ -275,6 +275,7 @@ struct result_timings {
     // Optional speculative metrics - only included when > 0
     int32_t draft_n = 0;
     int32_t draft_n_accepted = 0;
+    int32_t draft_n_forced   = 0; // 0o: accepted without verification (--lossy-specdec)
 
     json to_json() const;
 };

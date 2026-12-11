@@ -2375,14 +2375,24 @@ class ChatStore {
 
 		apiOptions.enableThinking = conversationsStore.getThinkingEnabled();
 		const effort = conversationsStore.getReasoningEffort();
-		if (effort !== ReasoningEffort.OFF) apiOptions.reasoningEffort = effort;
+		// 0o: for a template that names its own levels, the effort is sent as reasoning_effort
+		// (the server picks the closest template level) instead of a thinking token budget
+		const templateEffortLevels = modelsStore.getReasoningEffortLevels(
+			isRouterMode() ? selectedModelName() : null
+		);
+		if (effort !== ReasoningEffort.OFF) {
+			if (templateEffortLevels.length === 0) {
+				apiOptions.reasoningEffort = effort;
+			} else if (conversationsStore.getThinkingEnabled()) {
+				apiOptions.templateReasoningEffort = effort;
+			}
+		}
 
 		// 0o: the server honors thinking toggles only via chat_template_kwargs -
 		// translate the UI's thinking/effort controls into what the server reads
 		apiOptions.chat_template_kwargs = {
 			...(apiOptions.chat_template_kwargs as Record<string, unknown> | undefined),
-			enable_thinking:
-				conversationsStore.getThinkingEnabled() && effort !== ReasoningEffort.OFF ? 'true' : 'false'
+			enable_thinking: conversationsStore.getThinkingEnabled() && effort !== ReasoningEffort.OFF
 		};
 		delete apiOptions.enableThinking;
 

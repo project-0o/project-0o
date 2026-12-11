@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "gp100-fp16-mmv.cuh"
 #include "custom-q4-kernels.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -1376,6 +1377,186 @@ static bool ggml_cuda_mul_mat_vec_ptq1_0_nodp4a(
     }
     return true;
 }
+
+// 0o: PTQ1_0 single-token decode for NVIDIA GPUs with DP4A (Turing+). The generic MMVQ gives each thread one
+// 128-weight block, so a 5120-wide row (40 blocks) keeps only 40 of 128 threads busy (small_k: 4 rows per CTA)
+// and a 17408-wide row (136 blocks) needs a second pass for 8 threads. Here each warp owns R rows and its lanes
+// walk the blocks with a stride of 32; a lane loads its 128 activations (144 bytes of q8_1, 5x the 28-byte weight
+// block) into registers once and reuses them for the R rows (and fused gate rows). Per block the arithmetic is
+// vec_dot_ptq1_0_q8_1's (same sums in the same order).
+static __device__ __forceinline__ float ptq1_0_dot_regs(const block_ptq1_0 * __restrict__ bq, const int * u, const float * d8) {
+    int sumi[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t packed = get_int_b4(bq->qs, g);
+        uint32_t       v_lo   = __byte_perm(packed, 0, 0x4140);
+        uint32_t       v_hi   = __byte_perm(packed, 0, 0x4342);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const uint32_t w_lo = v_lo * 3;
+            const uint32_t w_hi = v_hi * 3;
+            v_lo = w_lo & 0x00FF00FF;
+            v_hi = w_hi & 0x00FF00FF;
+            const int q = ptq1_0_trits_to_signed(__byte_perm(w_lo, w_hi, 0x7531));
+            const int e = t * 16 + 4 * g;
+            sumi[e >> 5] = ggml_cuda_dp4a(q, u[e >> 2], sumi[e >> 5]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const uint32_t packed = get_int_b4(bq->qs + 16, g);
+        uint32_t       v_lo   = __byte_perm(packed, 0, 0x4140);
+        uint32_t       v_hi   = __byte_perm(packed, 0, 0x4342);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const uint32_t w_lo = v_lo * 3;
+            const uint32_t w_hi = v_hi * 3;
+            v_lo = w_lo & 0x00FF00FF;
+            v_hi = w_hi & 0x00FF00FF;
+            const int q = ptq1_0_trits_to_signed(__byte_perm(w_lo, w_hi, 0x7531));
+            const int e = 80 + t * 8 + 4 * g;
+            sumi[e >> 5] = ggml_cuda_dp4a(q, u[e >> 2], sumi[e >> 5]);
+        }
+    }
+    uint32_t v = (uint32_t) bq->qh[0] | ((uint32_t) bq->qh[1] << 16);
+#pragma unroll
+    for (int t = 0; t < 4; t += 2) {
+        const uint32_t w0 = v * 3;
+        v                 = w0 & 0x00FF00FF;
+        const uint32_t w1 = v * 3;
+        v                 = w1 & 0x00FF00FF;
+        const int q = ptq1_0_trits_to_signed(__byte_perm(w0, w1, 0x7531));
+        sumi[3] = ggml_cuda_dp4a(q, u[30 + t / 2], sumi[3]);
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        acc += d8[k] * (float) sumi[k];
+    }
+    return (float) bq->d * acc;
+}
+
+// W warps share one row (lanes stride by 32*W over its blocks): more loads in flight per row
+template <bool has_gate, int nwarps, int W, int minb>
+__launch_bounds__(nwarps*WARP_SIZE, minb)
+static __global__ void mul_mat_vec_ptq1_0_rowwarp(
+        const void * __restrict__ vx, const void * __restrict__ vgate, const block_q8_1 * __restrict__ y,
+        float * __restrict__ dst, const int nblk, const int nrows, const int stride_row_x, const ggml_glu_op glu_op,
+        const float * __restrict__ x_bias, const float * __restrict__ gate_bias) {
+    constexpr int rows_per_cta = nwarps / W;
+    const int rl   = threadIdx.y / W;   // row within the CTA
+    const int wl   = threadIdx.y % W;   // warp within the row
+    const int row  = blockIdx.x*rows_per_cta + rl;
+    const int lane = wl*WARP_SIZE + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const block_ptq1_0 * x = (const block_ptq1_0 *) vx + row*stride_row_x;
+    const block_ptq1_0 * g = (const block_ptq1_0 *) vgate + row*stride_row_x;
+    float acc  = 0.0f;
+    float accg = 0.0f;
+    if (row < nrows) {
+        for (int kb = lane; kb < nblk; kb += W*WARP_SIZE) {
+            const block_q8_1 * yb = y + kb*(QK_PTQ1_0/QK8_1);
+            int   u[32];
+            float d8[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d8[j] = __low2float(yb[j].ds);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    u[8*j + i] = get_int_b4(yb[j].qs, i);
+                }
+            }
+            acc += ptq1_0_dot_regs(x + kb, u, d8);
+            if constexpr (has_gate) {
+                accg += ptq1_0_dot_regs(g + kb, u, d8);
+            }
+        }
+    }
+
+    acc = warp_reduce_sum<WARP_SIZE>(acc);
+    if constexpr (has_gate) {
+        accg = warp_reduce_sum<WARP_SIZE>(accg);
+    }
+    if constexpr (W > 1) {
+        __shared__ float sh[nwarps][2];
+        if (threadIdx.x == 0) {
+            sh[threadIdx.y][0] = acc;
+            sh[threadIdx.y][1] = accg;
+        }
+        __syncthreads();
+        if (wl != 0) {
+            return;
+        }
+#pragma unroll
+        for (int w = 1; w < W; ++w) {
+            acc += sh[threadIdx.y + w][0];
+            if constexpr (has_gate) {
+                accg += sh[threadIdx.y + w][1];
+            }
+        }
+    }
+    if (threadIdx.x != 0 || row >= nrows) {
+        return;
+    }
+    float result = acc;
+    if (x_bias) {
+        result += x_bias[row];
+    }
+    if constexpr (has_gate) {
+        if (gate_bias) {
+            accg += gate_bias[row];
+        }
+        switch (glu_op) {
+            case GGML_GLU_OP_SWIGLU: result *= ggml_cuda_op_silu_single(accg); break;
+            case GGML_GLU_OP_GEGLU:  result *= ggml_cuda_op_gelu_single(accg); break;
+            case GGML_GLU_OP_SWIGLU_OAI: result = ggml_cuda_op_swiglu_oai_single(accg, result); break;
+            default: result *= accg; break;
+        }
+    }
+    dst[row] = result;
+}
+
+template <int W, int minb>
+static void launch_mul_mat_vec_ptq1_0_rowwarp(const void * vx, const void * vgate, ggml_glu_op glu_op, const block_q8_1 * y,
+        float * dst, const int nblk, const int nrows, const int stride_row_x, const float * x_bias, const float * gate_bias,
+        cudaStream_t stream) {
+    constexpr int nwarps = 4;
+    constexpr int rows_per_cta = nwarps / W;
+    const dim3 grid((nrows + rows_per_cta - 1) / rows_per_cta, 1, 1);
+    const dim3 block(WARP_SIZE, nwarps, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+    if (vgate) {
+        ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_rowwarp<true,  nwarps, W, minb>, lp, vx, vgate, y, dst, nblk, nrows, stride_row_x, glu_op, x_bias, gate_bias);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_rowwarp<false, nwarps, W, minb>, lp, vx, vgate, y, dst, nblk, nrows, stride_row_x, glu_op, x_bias, gate_bias);
+    }
+}
+
+static bool ggml_cuda_mul_mat_vec_ptq1_0_rowwarp(
+        const void * vx, const void * vgate, ggml_glu_op glu_op, const void * vy, float * dst, const int64_t ncols_x,
+        const int64_t nrows, const int64_t stride_row_x, const float * x_bias, const float * gate_bias, cudaStream_t stream) {
+    if (ncols_x % QK_PTQ1_0 != 0) {
+        return false;
+    }
+    // A/B: W*10 + occupancy hint (11, 14, 18, 21, 24, 28)
+    static const int oo_t = getenv("OO_PTQ1_ROWWARP_T") ? atoi(getenv("OO_PTQ1_ROWWARP_T")) : 24;
+    const int nblk = ncols_x / QK_PTQ1_0;
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+    const int n = (int) nrows, s = (int) stride_row_x;
+    switch (oo_t) {
+        case 14: launch_mul_mat_vec_ptq1_0_rowwarp<1, 4>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 18: launch_mul_mat_vec_ptq1_0_rowwarp<1, 8>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 21: launch_mul_mat_vec_ptq1_0_rowwarp<2, 1>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 24: launch_mul_mat_vec_ptq1_0_rowwarp<2, 4>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 28: launch_mul_mat_vec_ptq1_0_rowwarp<2, 8>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 41: launch_mul_mat_vec_ptq1_0_rowwarp<4, 1>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        case 44: launch_mul_mat_vec_ptq1_0_rowwarp<4, 4>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+        default: launch_mul_mat_vec_ptq1_0_rowwarp<1, 1>(vx, vgate, glu_op, y, dst, nblk, n, s, x_bias, gate_bias, stream); break;
+    }
+    return true;
+}
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_vec_q(
@@ -1455,6 +1636,12 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // 0o: Tesla P100 (GP100) single-token decode with FP16 arithmetic (gp100-fp16-mmv.cu); plain matmuls only
+    if (!ids && fusion_local.gate == nullptr && fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr &&
+            ggml_cuda_mul_mat_vec_gp100_fp16(ctx, src0, src1, dst)) {
+        return;
+    }
+
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const char * src1_q8_1 = ggml_cuda_mmq_cache_lookup(ctx, src0, src1, ids, ne10_padded, ne11, false, false, 1);
@@ -1503,6 +1690,15 @@ void ggml_cuda_mul_mat_vec_q(
                 ne02 == 1 && ne03 == 1 && nchannels_dst == 1 && ne3 == 1 &&
                 ggml_cuda_mul_mat_vec_ptq1_0_nodp4a(src0->data, src1_q8_1, dst_d, ne00, ne01, ncols_dst,
                     s01, stride_col_y, stride_col_dst, stream)) {
+            return;
+        }
+        // 0o: PTQ1_0 single-token decode, one warp per row (OO_PTQ1_ROWWARP=0 keeps the generic kernel)
+        static const bool oo_rowwarp = !getenv("OO_PTQ1_ROWWARP") || atoi(getenv("OO_PTQ1_ROWWARP")) != 0;
+        if (oo_rowwarp && src0->type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && !ids &&
+                ncols_dst == 1 && fusion_local.x_scale == nullptr && fusion_local.gate_scale == nullptr &&
+                ne02 == 1 && ne03 == 1 && nchannels_dst == 1 && ne3 == 1 &&
+                ggml_cuda_mul_mat_vec_ptq1_0_rowwarp(src0->data, fusion_local.gate, fusion_local.glu_op, src1_q8_1, dst_d,
+                    ne00, ne01, s01, (const float *) fusion_local.x_bias, (const float *) fusion_local.gate_bias, stream)) {
             return;
         }
     }

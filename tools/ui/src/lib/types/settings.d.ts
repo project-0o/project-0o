@@ -81,6 +81,8 @@ export interface SettingsChatServiceOptions {
 	enableThinking?: boolean;
 	// Reasoning effort level (low/medium/high/max) for thinking models
 	reasoningEffort?: ReasoningEffort;
+	// 0o: a reasoning_effort level named by the chat template (sent as reasoning_effort, no token budget)
+	templateReasoningEffort?: string;
 	tools?: OpenAIToolDefinition[];
 	// Generation parameters
 	temperature?: number;

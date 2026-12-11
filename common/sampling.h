@@ -95,6 +95,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+// 0o: accept a draft token without verification (--lossy-specdec); false if the grammar rejects it
+// or the reasoning budget is forcing its end sequence
+bool common_sampler_accept_unverified(struct common_sampler * gsmpl, llama_token token);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,

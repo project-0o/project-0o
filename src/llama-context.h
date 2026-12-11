@@ -226,7 +226,8 @@ private:
 
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
+    // 0o: logit_rows = false sizes the logits/sampling buffers for n_seq_max rows only (encoders that never output logits)
+    uint32_t output_reserve(int32_t n_outputs, bool logit_rows = true);
 
     void output_reorder();
 

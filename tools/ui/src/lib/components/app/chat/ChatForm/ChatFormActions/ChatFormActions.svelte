@@ -23,6 +23,8 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ROUTES } from '$lib/constants/routes';
+	import { isMobile } from '$lib/stores/viewport.svelte';
+	import ChatFormActionReasoning from './ChatFormActionReasoning.svelte';
 
 	interface Props {
 		canSend?: boolean;
@@ -157,6 +159,10 @@
 	<div class="flex items-center gap-1.5">
 		{#if hasProcessedTokens}
 			<ChatFormContextGauge />
+		{/if}
+
+		{#if !isMobile.current}
+			<ChatFormActionReasoning {disabled} />
 		{/if}
 
 		{#if showModelSelector}
