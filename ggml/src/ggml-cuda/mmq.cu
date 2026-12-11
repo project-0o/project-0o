@@ -169,9 +169,51 @@ void ggml_cuda_mul_mat_q(
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block +
             ggml_cuda_mmq_get_J_max(src0->type, fallback, cc, ne11) * sizeof(block_q8_1_mmq);
         const char * src1_q8_1 = reuse ? ggml_cuda_mmq_cache_lookup(ctx, src0, src1, nullptr, ne10_padded, ne11, use_native_fp4, false, 0) : nullptr;
-        const bool cache_hit = src1_q8_1 != nullptr;
+        bool cache_hit = src1_q8_1 != nullptr;
+
+        // 0o: prefill batches: the q8_1 copy of src1 only depends on src1 and the scale layout of src0's type,
+        // so consecutive matmuls on one src1 (also with different weight types sharing a layout) quantize it once
+        static const bool oo_no_big_reuse = getenv("OO_MMQ_NO_BIG_REUSE") != nullptr; // A/B
+        const bool big_reuse = ctx.mmq_reuse && !reuse && !use_native_fp4 && src0->op != GGML_OP_VIEW && !oo_no_big_reuse;
+        bool big_store = false;
+        if (big_reuse) {
+            const int layout = (int) mmq_get_q8_1_ds_layout(src0->type);
+            if (ctx.mmq_big_src1 == src1 && ctx.mmq_big_layout == layout && ctx.mmq_big_ne10_padded == ne10_padded) {
+                src1_q8_1 = (const char *) ctx.mmq_big_ptr;
+                cache_hit = true;
+            } else {
+                // room for the largest J tile so the kernels' out-of-bounds tile reads stay inside the buffer
+                const size_t nbytes_big = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1_mmq)/QK8_1_MMQ + 128*sizeof(block_q8_1_mmq);
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+                if (nbytes_big > ctx.mmq_big_size && capture == cudaStreamCaptureStatusNone) {
+                    if (ctx.mmq_big_ptr != nullptr) {
+                        CUDA_CHECK(cudaFree(ctx.mmq_big_ptr)); // synchronizes: no queued kernel still reads it
+                        ctx.mmq_big_ptr  = nullptr;
+                        ctx.mmq_big_size = 0;
+                    }
+                    const size_t nbytes_alloc = std::max(nbytes_big, (size_t) 64 << 20);
+                    if (cudaMalloc(&ctx.mmq_big_ptr, nbytes_alloc) == cudaSuccess) {
+                        ctx.mmq_big_size = nbytes_alloc;
+                    } else {
+                        (void) cudaGetLastError();
+                        ctx.mmq_big_ptr = nullptr;
+                    }
+                }
+                if (ctx.mmq_big_ptr != nullptr && nbytes_big <= ctx.mmq_big_size) {
+                    src1_q8_1                = (const char *) ctx.mmq_big_ptr;
+                    ctx.mmq_big_src1         = src1;
+                    ctx.mmq_big_layout       = layout;
+                    ctx.mmq_big_ne10_padded  = ne10_padded;
+                    big_store                = true;
+                } else {
+                    ctx.mmq_big_src1 = nullptr;
+                }
+            }
+        }
+
         ggml_cuda_pool_alloc<char> src1_q8_1_alloc(ctx.pool());
-        if (!cache_hit) {
+        if (!cache_hit && !big_store) {
             if (reuse) {
                 src1_q8_1 = ggml_cuda_mmq_cache_store(ctx, src0, src1, nullptr, ne10_padded, ne11, use_native_fp4, false, nbytes_src1_q8_1, 0);
             } else {
@@ -189,6 +231,13 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1_d, nullptr, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
+            } else if (ctx.mmq_glu_src1 == src1) {
+                const ggml_tensor * gate = src1->src[0];
+                const ggml_tensor * up   = src1->src[1];
+                const int64_t sg1 = gate->nb[1] / ts_src1, sg2 = gate->nb[2] / ts_src1, sg3 = gate->nb[3] / ts_src1;
+                const int64_t su1 = up->nb[1]   / ts_src1, su2 = up->nb[2]   / ts_src1, su3 = up->nb[3]   / ts_src1;
+                quantize_mmq_q8_1_swiglu_cuda((const float *) gate->data, (const float *) up->data, const_cast<char *>(src1_q8_1),
+                                              src0->type, ne10, sg1, sg2, sg3, su1, su2, su3, ne10_padded, ne11, ne12, ne13, stream);
             } else {
                 quantize_mmq_q8_1_cuda(src1_d, nullptr, const_cast<char *>(src1_q8_1), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);

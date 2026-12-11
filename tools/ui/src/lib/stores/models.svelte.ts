@@ -6,6 +6,7 @@ import { ModelsService } from '$lib/services/models.service';
 import { PropsService } from '$lib/services/props.service';
 import { serverStore, isRouterMode } from '$lib/stores/server.svelte';
 import {
+	detectReasoningEffortLevels,
 	detectThinkingSupport,
 	detectThinkingSupportWithReason
 } from '$lib/utils/chat-template-thinking-detector';
@@ -283,6 +284,32 @@ class ModelsStore {
 
 		const props = this.getModelProps(modelId);
 		return detectThinkingSupport(props?.chat_template ?? '');
+	}
+
+	/**
+	 * 0o: reasoning_effort levels named by a model's chat template (ascending); empty if fewer than two.
+	 * Uses the server's reasoning_effort_levels from /props, else detects them from the template.
+	 * In MODEL mode the global /props is used; in ROUTER mode /props?model=<id> (cached).
+	 */
+	getReasoningEffortLevels(modelId?: string | null): string[] {
+		let props: ApiLlamaCppServerProps | null | undefined;
+		if (!isRouterMode()) {
+			props = serverStore.props;
+		} else {
+			const id = modelId || this.selectedModelName;
+			if (!id) return [];
+			if (!this.modelPropsCache.get(id)) {
+				this.fetchModelProps(id);
+			}
+			props = this.getModelProps(id);
+		}
+		if (!props) return [];
+		const levels = Array.isArray(props.reasoning_effort_levels)
+			? props.reasoning_effort_levels
+			: detectReasoningEffortLevels(props.chat_template ?? '');
+		// one quoted name (gpt-oss only quotes its "medium" default, Cohere only "none") is not a
+		// level list; such templates keep the generic token-budget levels
+		return levels.length >= 2 ? levels : [];
 	}
 
 	/**

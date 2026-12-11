@@ -307,6 +307,10 @@ struct server_chat_params {
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
+// 0o: reasoning_effort levels a chat template names (best effort: common level names quoted in a
+// template that uses reasoning_effort), in ascending order; empty if the template ignores the variable
+std::vector<std::string> template_reasoning_effort_levels(const std::string & src);
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */

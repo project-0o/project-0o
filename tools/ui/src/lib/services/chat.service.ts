@@ -186,6 +186,7 @@ export class ChatService {
 			excludeReasoningFromContext,
 			enableThinking,
 			reasoningEffort,
+			templateReasoningEffort,
 			continueFinalMessage
 		} = options;
 
@@ -271,10 +272,21 @@ export class ChatService {
 		const reasoningBudgetTokens =
 			enableThinking && reasoningEffort ? (REASONING_EFFORT_TOKENS[reasoningEffort] ?? -1) : -1;
 
+		// 0o: the chat store passes the thinking switch as chat_template_kwargs (enableThinking is
+		// removed there), so merge those kwargs instead of dropping them
+		const optionKwargs = (options as { chat_template_kwargs?: Record<string, unknown> })
+			.chat_template_kwargs;
 		requestBody.chat_template_kwargs = {
 			...(requestBody.chat_template_kwargs ?? {}),
-			enable_thinking: enableThinking
+			...(optionKwargs ?? {}),
+			...(enableThinking !== undefined ? { enable_thinking: enableThinking } : {})
 		};
+
+		// 0o: a level named by the chat template; the server maps it into the template's
+		// reasoning_effort kwarg (closest level it names)
+		if (templateReasoningEffort) {
+			requestBody.reasoning_effort = templateReasoningEffort;
+		}
 
 		if (reasoningBudgetTokens >= 0) {
 			requestBody.thinking_budget_tokens = reasoningBudgetTokens;

@@ -1450,7 +1450,8 @@ int llama_context::encode(const llama_batch & batch_inp) {
     n_queued_tokens += n_tokens;
 
     // reserve output buffer
-    if (output_reserve(n_tokens) < n_tokens) {
+    // 0o: the DFlash encoder outputs hidden states only, no logits
+    if (output_reserve(n_tokens, /*logit_rows =*/ model.arch != LLM_ARCH_DFLASH) < n_tokens) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_tokens);
         return -2;
     };
@@ -2094,11 +2095,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, bool logit_rows) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
     const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    // 0o: rows of logits (and backend-sampling results) to reserve. the DFlash draft encodes up to n_ubatch prompt
+    // rows per call but never outputs their logits: sizing them for every row cost ~8 GB of pinned host memory
+    // for a 248k vocabulary and ~0.9 s to allocate during the first long prompt
+    const int64_t n_logit_rows  = logit_rows ? n_outputs_max : std::max<int64_t>(n_seq_max(), logits.size / std::max<int64_t>(1, vocab.n_tokens()));
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
@@ -2119,7 +2124,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
 
-    logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
+    logits.size     = has_logits     ? n_vocab*n_logit_rows      : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? hparams.n_embd_nextn()*n_outputs_max : 0;
 
@@ -2138,8 +2143,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+        backend_float_count = 2 * n_vocab * n_logit_rows;       // logits + probs
+        backend_token_count = (1 + n_vocab) * n_logit_rows;     // sampled + candidates
     }
 
     if (output_ids.empty()) {
@@ -2211,24 +2216,24 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     if (has_sampling) {
-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_logit_rows)};
         offset += sampling.logits.size * sizeof(float);
 
-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_logit_rows)};
         offset += sampling.probs.size * sizeof(float);
 
-        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_logit_rows};
         offset += sampling.sampled.size * sizeof(llama_token);
 
-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_logit_rows)};
         offset += sampling.candidates.size * sizeof(llama_token);
 
         // The count vectors keep track of the actual number of logits/probs/candidates
         // copied from the backend for each output row.
 
-        sampling.logits_count.resize(n_outputs_max);
-        sampling.probs_count.resize(n_outputs_max);
-        sampling.candidates_count.resize(n_outputs_max);
+        sampling.logits_count.resize(n_logit_rows);
+        sampling.probs_count.resize(n_logit_rows);
+        sampling.candidates_count.resize(n_logit_rows);
 
         std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
         std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
@@ -2366,7 +2371,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
-        model.arch == LLM_ARCH_INKLING2) {
+        model.arch == LLM_ARCH_INKLING2 ||
+        model.arch == LLM_ARCH_NANBEIGE) { // nanbeige: every loop pass adds nodes but no tensors
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,

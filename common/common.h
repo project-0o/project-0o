@@ -386,6 +386,13 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    // 0o: lossy speculative decoding (opt-in). after lossy_n tokens produced normally, the next draft
+    // token is accepted without the target model's check (--lossy-specdec N); with threshold_p > 0
+    // only when the draft's probability for it is at least threshold_p percent (--threshold-specdec P,
+    // lossy_n defaults to 1 then). 0 = off (lossless)
+    int32_t lossy_n     = 0;
+    float   threshold_p = 0.0f;
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
@@ -597,6 +604,8 @@ struct common_params {
     std::string dense_lossy_file;   // 0o: dormant - dense FFN pruning is disconnected; never set
     bool pp_opt            = false; // 0o: prompt-processing (prefill) speed optimizations
     bool pp_opt_4bit       = false; // 0o: --pp-opt + 4-bit KV cache (q4_0 unless -ctk/-ctv)
+    int32_t pp_opt_def_batch  = 0;  // 0o: -b/-ub before --pp-opt raised them (0 = not raised)
+    int32_t pp_opt_def_ubatch = 0;
     bool memory_saver_4bit = false; // 0o: q4_0 V cache, fewer checkpoints, smaller RAM prompt cache
     int  custom_q4_kernels = -1;    // 0o: custom CUDA 4-bit decode kernels: -1 = per-GPU automatic, 1 = always, 0 = never
     bool scheduler         = false; // 0o: KV-pool admission + preemption + post-decode overlap (server)

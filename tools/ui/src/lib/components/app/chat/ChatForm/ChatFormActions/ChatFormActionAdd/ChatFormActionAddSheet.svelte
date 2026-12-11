@@ -123,7 +123,7 @@
 							<span class="flex-1">Reasoning</span>
 
 							<span class="text-xs capitalize text-muted-foreground">
-								{reasoning.thinkingEnabled ? reasoning.currentEffort : 'off'}
+								{reasoning.thinkingEnabled ? reasoning.currentLabel : 'off'}
 							</span>
 						</Collapsible.Trigger>
 

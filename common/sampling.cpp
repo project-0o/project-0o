@@ -489,6 +489,35 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+// 0o: --lossy-specdec / --threshold-specdec: accept a draft token without the target model's check.
+// returns false (nothing accepted) while the reasoning budget is forcing its end message or when an
+// active grammar rejects the token, so forced tokens never break a tool call or JSON schema
+bool common_sampler_accept_unverified(struct common_sampler * gsmpl, llama_token token) {
+    if (!gsmpl) {
+        return false;
+    }
+
+    if (gsmpl->rbudget) {
+        const auto st = common_reasoning_budget_get_state(gsmpl->rbudget);
+        if (st == REASONING_BUDGET_FORCING || st == REASONING_BUDGET_WAITING_UTF8) {
+            return false;
+        }
+    }
+
+    if (gsmpl->grmr && grammar_should_apply(gsmpl)) {
+        llama_token_data td = { token, 0.0f, 0.0f };
+        llama_token_data_array arr = { &td, 1, -1, false };
+        llama_sampler_apply(gsmpl->grmr, &arr);
+        if (!std::isfinite(td.logit)) {
+            return false;
+        }
+    }
+
+    common_sampler_accept(gsmpl, token, true);
+
+    return true;
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

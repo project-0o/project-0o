@@ -2,6 +2,8 @@
 
 #include "common.h"
 #include "ggml.h"
+#include "ggml-cpu.h"
+#include "ggml-backend.h"
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -529,6 +531,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.confs) {
+                    if (result.size() == 1) {
+                        dp.confs->clear();
+                    }
+                    dp.confs->push_back(cur_p->data[0].p);
+                }
 
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
@@ -985,6 +993,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.confs) {
+                    if (result.size() == 1) {
+                        dp.confs->clear();
+                    }
+                    dp.confs->push_back(cur_p->data[0].p);
+                }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -1087,6 +1101,63 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// 0o: growable float array in pinned host memory when the GPU backend offers it. the DFlash feature stash is
+// uploaded to the draft model in large chunks during prefill; from pageable memory those copies (about 100 KB
+// per prompt token for Qwen3.8 + DFlash2) were the slowest part of the draft's prompt work
+struct oo_pinned_floats {
+    ggml_backend_buffer_t buf = nullptr;
+    float * ptr = nullptr;
+    size_t  n   = 0;
+    size_t  cap = 0;
+
+    oo_pinned_floats() = default;
+    oo_pinned_floats(const oo_pinned_floats &) = delete;
+    oo_pinned_floats & operator=(const oo_pinned_floats &) = delete;
+    oo_pinned_floats(oo_pinned_floats && o) noexcept { *this = std::move(o); }
+    oo_pinned_floats & operator=(oo_pinned_floats && o) noexcept {
+        std::swap(buf, o.buf); std::swap(ptr, o.ptr); std::swap(n, o.n); std::swap(cap, o.cap);
+        return *this;
+    }
+    ~oo_pinned_floats() {
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+    }
+
+    float * data()       { return ptr; }
+    size_t  size() const { return n; }
+    void    clear()      { n = 0; } // keeps the allocation for the next prompt
+
+    // new elements are not initialized
+    void resize(size_t new_n) {
+        if (new_n > cap) {
+            const size_t new_cap = std::max(new_n, cap + cap/2);
+            ggml_backend_buffer_t nb = ggml_backend_buft_alloc_buffer(host_buft(), new_cap*sizeof(float));
+            GGML_ASSERT(nb != nullptr && "DFlash: failed to allocate the feature stash");
+            float * np = (float *) ggml_backend_buffer_get_base(nb);
+            if (n > 0) {
+                std::memcpy(np, ptr, n*sizeof(float));
+            }
+            if (buf) {
+                ggml_backend_buffer_free(buf);
+            }
+            buf = nb;
+            ptr = np;
+            cap = new_cap;
+        }
+        n = new_n;
+    }
+
+    static ggml_backend_buffer_type_t host_buft() {
+        static ggml_backend_buffer_type_t b = [] {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            ggml_backend_buffer_type_t h = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            return h ? h : ggml_backend_cpu_buffer_type();
+        }();
+        return b;
+    }
+};
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1117,7 +1188,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool defer = false;
 
 
-    std::vector<std::vector<float>>     pend_feats; // [n_seq][n_pend * n_embd_enc]
+    std::vector<oo_pinned_floats>       pend_feats; // [n_seq][n_pend * n_embd_enc]
     std::vector<std::vector<llama_pos>> pend_pos;   // [n_seq][n_pend]
     std::vector<llama_pos>              pend_max;   // [n_seq], restart detection
 
@@ -1390,9 +1461,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const size_t off0 = poss.size();
 
+            // 0o: one pinned allocation for the whole stash (flush threshold + a batch) instead of growing it in steps
+            if (feats.cap == 0) {
+                const size_t n_cap = (size_t) 256*1024*1024/sizeof(float) + (size_t) llama_n_batch(ctx_tgt) * n_embd_enc;
+                feats.resize(n_cap);
+                feats.clear();
+            }
             feats.resize((off0 + (size_t) n_rows) * (size_t) n_embd_enc);
             poss.resize(off0 + n_rows);
 
+            llama_synchronize(ctx_tgt);
             for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                 const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                 if (!layer) {
@@ -1502,6 +1580,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (dp.dists) {
                 dp.dists->clear();
             }
+            if (dp.confs) {
+                dp.confs->clear();
+            }
 
             if (is_dflash2) {
                 GGML_ASSERT(dp.temperature <= 0.0f || dp.dists);
@@ -1549,6 +1630,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 std::max_element(scores, scores + selector_top_k));
                         result.push_back((llama_token) row[predecessor]);
                     }
+                    if (dp.confs) {
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            sum += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        dp.confs->push_back(1.0f / sum);
+                    }
                     if (dbg_this) {
                         std::string cand;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
@@ -1569,6 +1657,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.clear();
                     if (dp.dists) {
                         dp.dists->clear();
+                    }
+                    if (dp.confs) {
+                        dp.confs->clear();
                     }
                 }
                 continue;
@@ -1595,6 +1686,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.confs) {
+                    dp.confs->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1981,6 +2075,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.confs) {
+                    if (result.size() == 1) {
+                        dp.confs->clear();
+                    }
+                    dp.confs->push_back(cur_p->data[0].p);
+                }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -2670,6 +2770,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_outputs_max = params.n_parallel * per_seq;
         result.n_batch  = std::max(result.n_batch,  result.n_outputs_max);
         result.n_ubatch = std::max(result.n_ubatch, result.n_outputs_max);
+        // 0o: the deferred prompt injection encodes and injects the stashed prompt in n_ubatch chunks; a whole
+        // n_batch per chunk means a quarter of the passes (and host syncs) at the default sizes
+        result.n_ubatch = std::max(result.n_ubatch, result.n_batch);
     }
 
     return result;

@@ -5961,7 +5961,15 @@ struct test_concat : public test_case {
             ggml_set_name(a, "a");
         }
         ggml_tensor * b;
-        if (v & 2) {
+        if (v & 16) {
+            // 0o: b is a transposed view (dims 0 and 1 swapped), as in the gated-delta-net conv input concat
+            std::array<int64_t, 4> ne = { ne_b[1], ne_b[0], ne_b[2], ne_b[3] };
+            b = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(b, "b");
+
+            b = ggml_transpose(ctx, b);
+            ggml_set_name(b, "transpose_of_b");
+        } else if (v & 2) {
             auto ne = ne_b; ne[0] *= 3; ne[1] *= 2; ne[2] *= 4;
             b = ggml_new_tensor(ctx, type, 4, ne.data());
             ggml_set_name(b, "b");
@@ -9885,6 +9893,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // 0o: dim-0 concat with a transposed second source (gated-delta-net conv input)
+    for (auto ne_a : std::vector<std::array<int64_t, 4>>{ {3, 70, 2, 1}, {3, 33, 1, 1}, {3, 8192, 1, 1}, {1, 100, 3, 2} }) {
+        for (int64_t nb : { 1, 45, 512 }) {
+            test_cases.emplace_back(new test_concat(GGML_TYPE_F32, ne_a, nb, 0, 16));
+        }
+    }
+
     for (int v : { 0, 1, 2, 3 }) {
         for (int dim : { 0, 1, 2, 3, }) {
             test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {11, 12, 13, 14}, 7, dim, v));
@@ -10379,6 +10394,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // 0o: P100 FP16 single-token decode (gp100-fp16-mmv.cu): partial 8-superblock groups, a row count that is not a
+    // multiple of the warps, 27B/9B row widths
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int k : {256, 2304, 4096, 12288}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 70, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+
+    // 0o: PTQ1_0 single-token decode, one warp per row (mmvq.cu): rows of 5, 33, 136 blocks (tail lanes), a row count
+    // that leaves a partial CTA, fused gate (SwiGLU/GeGLU) and gate + bias (generic kernel)
+    for (int k : {640, 4224, 5120, 17408}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 70, 1, k, {1, 1}, {1, 1}));
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+            for (bool with_bias : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_PTQ1_0, glu_op, 1, 70, k,
+                    false, 1, 1, false, with_bias, true, false, {1, 1}));
+            }
+        }
+    }
+
+    // 0o: prefill batches large enough for the CUDA MMQ column slabs (many row tiles, >2 slabs, ragged last slab)
+    for (ggml_type type_a : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int n : {1100, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 17408, n, 512, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -10532,6 +10574,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
+        }
+    }
+
+    // 0o: prefill shapes of a 27B dense model (5120 hidden, 17408 FFN) at the default and --pp-opt ubatch sizes
+    for (ggml_type type_a : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_PTQ1_0}) {
+        for (int n : {512, 2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
         }
     }
 

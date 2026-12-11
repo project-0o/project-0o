@@ -27,7 +27,7 @@
 				Reasoning
 
 				<span class="capitalize text-muted-foreground">
-					{reasoning.thinkingEnabled ? reasoning.currentEffort : 'off'}
+					{reasoning.thinkingEnabled ? reasoning.currentLabel : 'off'}
 				</span>
 			</span>
 		</DropdownMenu.SubTrigger>

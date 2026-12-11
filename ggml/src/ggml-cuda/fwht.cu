@@ -3,7 +3,8 @@
 
 template <int N>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
-__global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, const float scale) {
+__global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, const float scale,
+        const float * signs, const int64_t blocks_per_row) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -14,6 +15,8 @@ __global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, 
 
     src += r * N;
     dst += r * N;
+    // 0o: fused sign flip (x*signs)*scale, the same two roundings as the separate MUL and this kernel
+    const float * sgn = signs ? signs + (r % blocks_per_row) * N : nullptr;
 
     static constexpr int el_w = N / warp_size;
     float     reg[el_w];
@@ -22,7 +25,7 @@ __global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, 
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        reg[i] = src[i * warp_size + lane] * scale;
+        reg[i] = sgn ? (src[i * warp_size + lane] * sgn[i * warp_size + lane]) * scale : src[i * warp_size + lane] * scale;
     }
 
 #pragma unroll
@@ -58,7 +61,7 @@ __global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, 
     }
 }
 
-bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst) {
+bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst, const float * signs, int64_t signs_n) {
     GGML_ASSERT(ggml_are_same_shape(src, dst));
     if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
         return false;
@@ -81,22 +84,26 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
         ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
 
     const float scale = 1 / sqrtf(n);
+    if (signs && signs_n % n != 0) {
+        return false;
+    }
+    const int64_t bpr = signs ? signs_n / n : 1;
 
     switch (n) {
         case 64:
-            ggml_cuda_kernel_launch(fwht_cuda<64>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<64>, launch_params, src_d, dst_d, rows, scale, signs, bpr);
             return true;
         case 128:
-            ggml_cuda_kernel_launch(fwht_cuda<128>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<128>, launch_params, src_d, dst_d, rows, scale, signs, bpr);
             return true;
         case 256:
-            ggml_cuda_kernel_launch(fwht_cuda<256>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<256>, launch_params, src_d, dst_d, rows, scale, signs, bpr);
             return true;
         case 512:
-            ggml_cuda_kernel_launch(fwht_cuda<512>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<512>, launch_params, src_d, dst_d, rows, scale, signs, bpr);
             return true;
         case 1024: // 0o: PrismML Bonsai PTQ1_0 rotations use 1024-wide blocks
-            ggml_cuda_kernel_launch(fwht_cuda<1024>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<1024>, launch_params, src_d, dst_d, rows, scale, signs, bpr);
             return true;
         default:
             return false;

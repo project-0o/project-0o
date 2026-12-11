@@ -182,6 +182,11 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     std::vector<common_speculative_token_dist> spec_dists;
+
+    // 0o: --lossy-specdec / --threshold-specdec
+    std::vector<float> spec_confs;      // draft probability of each draft token
+    int32_t n_lossy_since   = 0;        // tokens produced normally since the last unchecked one
+    bool    spec_force_next = false;    // re-verify after a checkpoint restore: keep draft[0] unchecked
     common_prompt_checkpoint spec_ckpt;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
@@ -307,6 +312,7 @@ struct server_slot {
     int32_t n_draft_total = 0;      // Total draft tokens generated
     int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
     int32_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
+    int32_t n_draft_forced = 0;     // 0o: draft tokens accepted without verification (--lossy-specdec)
     std::vector<int32_t> n_accepted_per_pos; // Accepted tokens per draft position
 
     void reset() {
@@ -331,8 +337,11 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_dists.clear();
+            spec_confs.clear();
             spec_ckpt.clear();
         }
+        n_lossy_since   = 0;
+        spec_force_next = false;
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -341,6 +350,7 @@ struct server_slot {
         n_draft_total = 0;
         n_draft_accepted = 0;
         n_draft_verif_steps = 0;
+        n_draft_forced = 0;
         n_accepted_per_pos.clear();
 
         task_prev = std::move(task);
@@ -538,6 +548,7 @@ struct server_slot {
         if (n_draft_total > 0) {
             timings.draft_n          = n_draft_total;
             timings.draft_n_accepted = n_draft_accepted;
+            timings.draft_n_forced   = n_draft_forced;
         }
 
         return timings;
@@ -644,8 +655,8 @@ struct server_slot {
             }
 
             SLT_INF(*this,
-                    "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
-                    draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+                    "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f, unchecked = %d\n",
+                    draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len, n_draft_forced);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
@@ -3307,7 +3318,9 @@ private:
                             /* .dists    = */ &slot.spec_dists,
                             /* .temperature = */ slot.task->params.sampling.temp,
                             /* .seed     = */ common_sampler_get_seed(slot.smpl.get()),
+                            /* .confs    = */ &slot.spec_confs,
                         };
+                        slot.spec_confs.clear();
 
                         drafting.push_back(&slot);
                     }
@@ -4230,6 +4243,8 @@ private:
 
             GGML_ASSERT(n_draft > 0);
 
+            bool lossy_forced = false;
+
             // verify and try to accept the draft
             {
                 // save the sampler sampler state in case we need to restore it
@@ -4239,10 +4254,43 @@ private:
                 const bool can_rollback =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft <= llama_n_rs_seq(ctx_tgt));
-                auto accepted = can_rollback && slot.task->params.sampling.temp > 0.0f &&
-                                slot.spec_dists.size() == slot.spec_draft.size()
-                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_dists)
-                    : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                // 0o: --lossy-specdec / --threshold-specdec: after lossy_n normal tokens the first draft token
+                // is taken without the target's check (the target still evaluates it, which the following
+                // tokens need; only a wrong guess is no longer thrown away). the rest of the draft is
+                // verified as usual against target logits computed after that token
+                const auto & sp = params_base.speculative;
+                bool forced = false;
+                if (slot.spec_force_next) {
+                    forced = common_sampler_accept_unverified(slot.smpl.get(), slot.spec_draft[0]);
+                } else if (sp.lossy_n > 0 && slot.n_lossy_since >= sp.lossy_n &&
+                        (sp.threshold_p <= 0.0f ||
+                         (slot.spec_confs.size() == n_draft && slot.spec_confs[0] * 100.0f >= sp.threshold_p))) {
+                    forced = common_sampler_accept_unverified(slot.smpl.get(), slot.spec_draft[0]);
+                }
+                slot.spec_force_next = false;
+                lossy_forced = forced;
+
+                const bool use_dists = can_rollback && slot.task->params.sampling.temp > 0.0f &&
+                                       slot.spec_dists.size() == slot.spec_draft.size();
+                std::vector<llama_token> accepted;
+                if (!forced) {
+                    accepted = use_dists
+                        ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_dists)
+                        : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                } else {
+                    const std::vector<int> idxs(slot.spec_i_batch.begin() + 1, slot.spec_i_batch.end());
+                    const llama_tokens rest(slot.spec_draft.begin() + 1, slot.spec_draft.end());
+                    std::vector<llama_token> tail;
+                    if (use_dists) {
+                        const std::vector<common_speculative_token_dist> dists(slot.spec_dists.begin() + 1, slot.spec_dists.end());
+                        tail = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, idxs, rest, dists);
+                    } else {
+                        tail = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, idxs, rest);
+                    }
+                    accepted.reserve(tail.size() + 1);
+                    accepted.push_back(slot.spec_draft[0]);
+                    accepted.insert(accepted.end(), tail.begin(), tail.end());
+                }
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -4282,6 +4330,8 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         slot.smpl = std::move(smpl_save);
+                        // the restored draft is verified again: keep its first token unchecked
+                        slot.spec_force_next = forced;
 
                         return;
                     }
@@ -4306,6 +4356,14 @@ private:
             // update how many tokens out of those tested were accepted
             slot.n_draft_accepted += ids.size() - 1;
             slot.n_draft_verif_steps += 1;
+
+            // 0o: --lossy-specdec spacing counts the tokens after the last unchecked one
+            if (lossy_forced) {
+                slot.n_draft_forced += 1;
+                slot.n_lossy_since = (int32_t) ids.size() - 1;
+            } else {
+                slot.n_lossy_since += (int32_t) ids.size();
+            }
 
             if (slot.n_accepted_per_pos.empty()) {
                 slot.n_accepted_per_pos.resize(common_speculative_n_max(&params_base.speculative), 0);
@@ -5202,6 +5260,9 @@ void server_routes::init_routes() {
             { "ui_settings",                 meta->json_ui_settings },
             { "chat_template",               tmpl_default },
             { "chat_template_caps",          meta->chat_template_caps },
+            { "reasoning_effort_levels",     meta->chat_params.tmpls
+                                                ? template_reasoning_effort_levels(common_chat_templates_source(meta->chat_params.tmpls.get()))
+                                                : std::vector<std::string>() },
             { "bos_token",                   meta->bos_token_str },
             { "eos_token",                   meta->eos_token_str },
             { "build_info",                  meta->build_info },

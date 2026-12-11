@@ -782,8 +782,52 @@ static void convert_unary_cuda(const void * vx, dst_t * y,
         (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
 }
 
+// Contiguous f32 <-> f16 casts, 8 elements per thread with 16-byte loads/stores.
+// Same rounding as the scalar kernel (RN for f32 -> f16, exact for f16 -> f32).
+// These casts wrap every cuBLAS f16 matmul during prefill; the scalar kernel
+// reaches only about half of the DRAM bandwidth.
+template <typename src_t, typename dst_t>
+static __global__ void convert_unary_cont_vec8(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t n8) {
+    const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= n8) {
+        return;
+    }
+    if constexpr (std::is_same_v<src_t, half> && std::is_same_v<dst_t, float>) {
+        const uint4 hv = ((const uint4 *) vx)[i];
+        const half2 * h2 = (const half2 *) &hv;
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        const float2 f2 = __half22float2(h2[2]);
+        const float2 f3 = __half22float2(h2[3]);
+        float4 * o = (float4 *) y + 2*i;
+        o[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        o[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        static_assert(std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>, "unsupported vec8 conversion");
+        const float4 a = ((const float4 *) vx)[2*i + 0];
+        const float4 b = ((const float4 *) vx)[2*i + 1];
+        half2 h[4];
+        h[0] = __floats2half2_rn(a.x, a.y);
+        h[1] = __floats2half2_rn(a.z, a.w);
+        h[2] = __floats2half2_rn(b.x, b.y);
+        h[3] = __floats2half2_rn(b.z, b.w);
+        ((uint4 *) y)[i] = *(const uint4 *) h;
+    }
+}
+
 template <typename src_t, typename dst_t>
 static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    if constexpr ((std::is_same_v<src_t, half> && std::is_same_v<dst_t, float>) ||
+                  (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>)) {
+        if (k % 8 == 0 && (uintptr_t) vx % 16 == 0 && (uintptr_t) y % 16 == 0) {
+            const int64_t n8 = k / 8;
+            const int64_t num_blocks = (n8 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+            if (num_blocks <= INT_MAX) {
+                convert_unary_cont_vec8<src_t, dst_t><<<(unsigned) num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, n8);
+                return;
+            }
+        }
+    }
     convert_unary_cuda<src_t>(vx, y, k, 1, 1, 1, k, k, k, stream);
 }
 

@@ -84,3 +84,26 @@ export function detectThinkingSupportWithReason(t: string): { supported: boolean
 	}
 	return { supported: false, reason: 'No thinking patterns found' };
 }
+
+/** 0o: common reasoning_effort level names, ascending (same list as the server). */
+export const TEMPLATE_REASONING_EFFORT_NAMES = [
+	'none',
+	'minimal',
+	'low',
+	'medium',
+	'high',
+	'xhigh',
+	'max'
+] as const;
+
+/**
+ * 0o: best-effort list of the reasoning_effort levels a chat template names: the common level
+ * names that appear quoted in a template that uses reasoning_effort. Mirrors the server's
+ * template_reasoning_effort_levels(), used when /props has no reasoning_effort_levels field.
+ */
+export function detectReasoningEffortLevels(t: string): string[] {
+	if (!t || !t.includes('reasoning_effort')) return [];
+	return TEMPLATE_REASONING_EFFORT_NAMES.filter(
+		(name) => t.includes(`'${name}'`) || t.includes(`"${name}"`)
+	);
+}

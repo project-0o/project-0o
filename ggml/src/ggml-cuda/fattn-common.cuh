@@ -1331,7 +1331,15 @@ void launch_fattn(
         const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
         // 0o: sparse tiles end at their own column count, far below the KV length the stream-k split assumes
-        const bool use_stream_k = !sparse && (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75);
+        // 0o: with many waves of tiles (large prefill ubatches) whole tiles in launch order are faster: concurrent
+        // blocks then work on neighbouring query tiles and sweep the same K/V in step, so K/V stays in L2. stream-k
+        // gives each block a long run of tiles; with a causal mask (KV_max) those differ in length, the blocks
+        // drift apart and every block streams K/V from DRAM once it no longer fits in L2 (Qwen3.8 at 20k: 17x
+        // the time per ubatch of the first one instead of ~5x). OO_FA_STREAM_K=1 restores stream-k (A/B).
+        static const bool oo_force_stream_k = getenv("OO_FA_STREAM_K") != nullptr;
+        const bool oo_many_waves = !oo_force_stream_k && KV_max.ptr && tiles_nwaves >= 4;
+        const bool use_stream_k = !sparse && !oo_many_waves &&
+            (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

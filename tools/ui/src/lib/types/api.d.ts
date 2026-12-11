@@ -245,6 +245,8 @@ export interface ApiLlamaCppServerProps {
 		video: boolean;
 	};
 	chat_template: string;
+	/** 0o: reasoning_effort levels the chat template names (ascending); absent on other servers */
+	reasoning_effort_levels?: string[];
 	bos_token: string;
 	eos_token: string;
 	build_info: string;
@@ -269,6 +271,8 @@ export interface ApiChatCompletionRequest {
 	tools?: ApiChatCompletionTool[];
 	// Reasoning parameters
 	reasoning_format?: string;
+	/** 0o: chat template reasoning_effort level */
+	reasoning_effort?: string;
 	// Generation parameters
 	temperature?: number;
 	max_tokens?: number;
