@@ -604,6 +604,7 @@ struct common_params {
     std::string dense_lossy_file;   // 0o: dormant - dense FFN pruning is disconnected; never set
     bool pp_opt            = false; // 0o: prompt-processing (prefill) speed optimizations
     bool pp_opt_4bit       = false; // 0o: --pp-opt + 4-bit KV cache (q4_0 unless -ctk/-ctv)
+    bool pp_opt_4bit_ex    = false; // 0o: --pp-opt-4bit + NVFP4 activations/weights in Blackwell prefill matmuls (lossy)
     int32_t pp_opt_def_batch  = 0;  // 0o: -b/-ub before --pp-opt raised them (0 = not raised)
     int32_t pp_opt_def_ubatch = 0;
     bool memory_saver_4bit = false; // 0o: q4_0 V cache, fewer checkpoints, smaller RAM prompt cache
