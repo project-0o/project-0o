@@ -764,8 +764,7 @@ llama-server -m models/Qwen3.5-4B-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -b 
 
 | Engine | Decode, 1 request (tok/s) | Decode, 4 requests, aggregate (tok/s) | Prefill 2k (tok/s) | Prefill 20k (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 0o | 13.4 | 28.1 | 415.1 | 394.9 |
-| 0o, all 32 layers on GPU | 62.2 | 72.1 | 829.0 | 735.0 |
+| 0o | 62.2 | 72.1 | 829.0 | 735.0 |
 | llama.cpp mainline Vulkan | 6.3 | 14.9 | 36.5 | 28.1 |
 
 Commands used:
