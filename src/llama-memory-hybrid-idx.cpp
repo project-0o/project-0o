@@ -420,7 +420,20 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
 
     std::vector<int32_t>      filled(n_blocks);
     std::vector<llama_seq_id> blk_seq(n_blocks);
-    std::vector<int32_t>      pos_cell; // cell of each position below n_blocks*r, -1 if none
+    // 0o: tokens are placed by their rank in the sequence (its cells sorted by position, then cell), as mainline does
+    // for qwen4exp (indexer_kpool_by_order): the cells of an M-RoPE image share one position. For text the rank is the
+    // position, so text-only prompts are unchanged; positions alone crashed on the first image ("no row to pad").
+    std::vector<int32_t>      ord_cell; // cell of each rank
+    std::vector<int32_t>      cell_ord; // rank of each cell, -1 if empty
+    std::vector<int32_t>      pos_start;
+    const auto & sinfo = get_idx()->get_sinfo();
+    GGML_ASSERT((int64_t) sinfo.n_stream() == n_ns && (int64_t) sinfo.size() == n_tps);
+    // a token's rank, from the cell it was placed in
+    auto tok_ord = [&](int64_t s, int64_t ii) {
+        const int32_t q = cell_ord[sinfo.idxs[s][ii]];
+        GGML_ASSERT(q >= 0 && "qsa: ubatch token without a cell");
+        return (llama_pos) q;
+    };
 
     for (int64_t s = 0; s < n_ns; ++s) {
         // one sequence per stream: positions name cells only within a sequence
@@ -436,16 +449,37 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
         std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
         std::fill(filled.begin(),  filled.end(),  0);
         std::fill(blk_seq.begin(), blk_seq.end(), -1);
-        pos_cell.assign(n_blocks*r, -1);
+        ord_cell.assign(n_blocks*r, -1);
+        cell_ord.assign(n_kv, -1);
+
+        // counting sort by position (stable in the cell index): rank = cells before it in (position, cell) order;
+        // M-RoPE positions can run past the cell count (an image advances them by its extent), ranks cannot
+        llama_pos p_max = -1;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (!cells.is_empty(j)) {
+                p_max = std::max(p_max, cells.pos_get(j));
+            }
+        }
+        pos_start.assign((size_t) p_max + 2, 0);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (!cells.is_empty(j)) {
+                const llama_pos p = cells.pos_get(j);
+                GGML_ASSERT(p >= 0);
+                pos_start[p + 1]++;
+            }
+        }
+        for (llama_pos p = 0; p <= p_max; ++p) {
+            pos_start[p + 1] += pos_start[p];
+        }
 
         for (int64_t j = 0; j < n_kv; ++j) {
             if (cells.is_empty(j)) {
                 continue;
             }
 
-            const llama_pos p = cells.pos_get(j);
+            const llama_pos p = pos_start[cells.pos_get(j)]++; // the cell's rank
             const int64_t   b = p/r;
-            GGML_ASSERT(b < n_blocks && "qsa: cell position runs past the cell window");
+            GGML_ASSERT(b < n_blocks && "qsa: cell rank runs past the cell window");
 
             const llama_seq_id sj = cells.seq_get(j);
             if (blk_seq[b] < 0) {
@@ -454,7 +488,8 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
             GGML_ASSERT(blk_seq[b] == sj && "qsa: one sequence per stream");
 
             cur_blk_cells[b*r + (p%r)] = (int32_t) j;
-            pos_cell[p] = (int32_t) j;
+            ord_cell[p] = (int32_t) j;
+            cell_ord[j] = (int32_t) p;
             filled[b]++;
         }
 
@@ -470,9 +505,20 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
                 h_new_cells[n_new*r + k] = (int32_t) (row0 + cur_blk_cells[b*r + k]);
             }
             h_new_rep[n_new] = row0 + cur_blk_cells[b*r + r - 1];
-            for (int64_t sec = 0; sec < 4; ++sec) {
-                h_new_pos[sec*n_new_g + n_new] = (int32_t) (b*r);
+            // the pooled key rotates to the M-RoPE position of its first member (text: b*r in every section)
+            const int32_t   c0 = cur_blk_cells[b*r];
+            const llama_pos p0 = cells.pos_get(c0);
+            llama_pos py = p0;
+            llama_pos px = p0;
+            if (ubatch->is_pos_2d()) {
+                const auto & e = cells.ext_get(c0);
+                py = e.y;
+                px = e.x;
             }
+            h_new_pos[0*n_new_g + n_new] = (int32_t) p0;
+            h_new_pos[1*n_new_g + n_new] = (int32_t) py;
+            h_new_pos[2*n_new_g + n_new] = (int32_t) px;
+            h_new_pos[3*n_new_g + n_new] = (int32_t) p0;
             n_new++;
         };
 
@@ -486,7 +532,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
         } else {
             // the ubatch's tokens that complete a block, the block's other members are already in the cache
             for (int64_t ii = 0; ii < n_tps; ++ii) {
-                const llama_pos q = ubatch->pos[s*n_tps + ii];
+                const llama_pos q = tok_ord(s, ii);
                 const int64_t   b = q/r;
                 if ((q + 1) % r == 0 && filled[b] == r) {
                     add_new(b);
@@ -496,9 +542,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
 
         // rows of this ubatch's tokens that are not a block's last member
         for (int64_t ii = 0; ii < n_tps && (int64_t) pad_rows.size() < n_new_g; ++ii) {
-            const llama_pos q = ubatch->pos[s*n_tps + ii];
-            if ((q + 1) % r != 0 && q < (llama_pos) pos_cell.size() && pos_cell[q] >= 0) {
-                pad_rows.push_back(row0 + pos_cell[q]);
+            const llama_pos q = tok_ord(s, ii);
+            if ((q + 1) % r != 0) {
+                pad_rows.push_back(row0 + ord_cell[q]);
             }
         }
 
@@ -513,7 +559,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
         for (int64_t ii = 0; ii < n_tps; ++ii) {
             const int64_t      i      = s*n_tps + ii;
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
-            const llama_pos    q      = ubatch->pos[i];
+            const llama_pos    q      = tok_ord(s, ii);
 
             // complete blocks that end at or before the token, then the token's incomplete block
             const int64_t n_vis = (q + 1)/r;
@@ -536,7 +582,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
             float   * cur_tail_mask = dst_tail_mask  + i*n_tail;
             for (int64_t k = 0; k < n_tail; ++k) {
                 const llama_pos pt = (llama_pos) (n_vis*r + k);
-                const int32_t   c  = k < r - 1 && pt <= q && pt < (llama_pos) pos_cell.size() ? pos_cell[pt] : -1;
+                const int32_t   c  = k < r - 1 && pt <= q ? ord_cell[pt] : -1;
                 cur_tail[k]      = c >= 0 ? c : (int32_t) n_kv;
                 cur_tail_mask[k] = c >= 0 ? 0.0f : -INFINITY;
             }

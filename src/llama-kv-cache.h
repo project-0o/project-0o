@@ -398,6 +398,9 @@ public:
 
     uint32_t get_n_kv() const;
 
+    // 0o: the cells of the current ubatch (qwen4exp QSA ranks a token by its cell)
+    const llama_kv_cache::slot_info & get_sinfo() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

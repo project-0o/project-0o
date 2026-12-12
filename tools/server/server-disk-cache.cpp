@@ -375,8 +375,16 @@ void server_disk_cache::put(server_prompt && prompt,
     }
 
     pending_write pw;
-    const llama_tokens & toks_ref = prompt.tokens.get_tokens();
-    pw.toks.assign(toks_ref.begin(), toks_ref.end());
+    // element-wise: get_tokens() asserts on a multimodal server (--mmproj), even for a text-only prompt
+    pw.toks.resize(prompt.tokens.size());
+    for (size_t i = 0; i < pw.toks.size(); ++i) {
+        pw.toks[i] = prompt.tokens[i];
+    }
+    // a prompt with images or audio is not stored: on disk a media chunk would be only its placeholder tokens, so
+    // two different images would match each other (the RAM cache keeps such prompts, it compares the chunks)
+    if (std::find(pw.toks.begin(), pw.toks.end(), LLAMA_TOKEN_NULL) != pw.toks.end()) {
+        return;
+    }
     pw.main = std::move(main);
     pw.drft = std::move(drft);
     pw.checkpoints = std::move(prompt.checkpoints);
@@ -593,7 +601,8 @@ const server_disk_cache::entry * server_disk_cache::find_best(const server_token
         // common prefix length with the request
         size_t lcp = 0;
         const size_t n = std::min(toks.size(), (size_t) tokens_new.size());
-        while (lcp < n && toks[lcp] == tokens_new[lcp]) {
+        // stops at the request's first media placeholder: stored entries never hold media
+        while (lcp < n && toks[lcp] == tokens_new[lcp] && tokens_new[lcp] != LLAMA_TOKEN_NULL) {
             lcp++;
         }
 
@@ -723,7 +732,8 @@ bool server_disk_cache::load(server_prompt & prompt, const server_tokens & token
 
     // hand the stored prompt to the caller (same contract as the RAM cache)
     server_prompt restored;
-    restored.tokens      = server_tokens(best_tokens, false);
+    // keep the slot's multimodal mode: a request that adds an image to the restored prompt appends media chunks
+    restored.tokens      = server_tokens(best_tokens, prompt.tokens.has_mtmd);
     restored.checkpoints = std::move(checkpoints);
     const size_t n_ckpt  = restored.checkpoints.size();
     prompt = std::move(restored);
