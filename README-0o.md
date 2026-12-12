@@ -2,7 +2,7 @@
 
 Project 0o is an inference engine and server focused on efficient GGUF inference. It includes both OpenAI- and Anthropic-compatible APIs (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`), a web UI, and numerous optional and default optimizations for faster and cheaper inference: continuous batching with fair prefill scheduling, speculative decoding with DFlash2 drafts, MoE memory and expert-streaming options, custom CUDA decode kernels, a RAM + disk prompt cache that can persist across restarts, and `--0o-quant`, which requantizes GGUF models into faster files for this engine.
 
-Default optimizations keep model output quality unchanged. Options that trade quality for speed or memory (for example `--lossy`, `--expert-opt`, `--pp-opt-4bit`, `--memory-saver-4bit`, and the `-0o-max` file written by `--0o-quant`) are always opt-in.
+Default optimizations keep model output quality unchanged. Options that trade quality for speed or memory (for example `--lossy`, `--expert-opt`, `--pp-opt-4bit`, `--pp-opt-4bit-ex`, `--memory-saver-4bit`, and the `-0o-max` file written by `--0o-quant`) are always opt-in.
 
 Prebuilt binaries target DGX Spark, Tesla P100, generic Vulkan GPUs (AMD and NVIDIA), and x86-64 CPUs.
 
@@ -397,6 +397,28 @@ Includes `--pp-opt` and changes both KV-cache sides from the default `q8_0` to `
 ```
 
 This reduces KV memory and decode bandwidth but can reduce output quality. Validate it on your model and workload. Explicit `-ctk` and `-ctv` selections override the 4-bit defaults. A 4-bit K cache can break models whose keys have large outliers (see the measurements under `--memory-saver-4bit`); `--memory-saver-4bit` is the safer way to save memory.
+
+### `--pp-opt-4bit-ex`
+
+Everything `--pp-opt-4bit` does, plus faster prefill on Blackwell GPUs such as the DGX Spark. Prompt matrix multiplications with about 4-bit weights (Q4_K, Q4_0, Q4_1, IQ4_XS, IQ4_NL, MXFP4, NVFP4, PTQ1_0 and lower-bit types) run on the FP4 tensor cores: the activations are rounded to 4 bits (NVFP4: FP4 values with an FP8 scale per 16 values and an FP32 scale per token), and the weights use an NVFP4 copy made the first time each matrix is used. The copy takes about as much memory again as those weights, and the first prompt after startup takes a few seconds longer while it is made.
+
+```bash
+./0o-engine-spark -m model.gguf -ngl 999 -fa on --pp-opt-4bit-ex
+```
+
+This is lossy: prompt processing loses precision. Decode (generated tokens), tensors stored at 5-8 bits, the output layer and MoE expert matrices keep the normal kernels. On other GPUs the flag is the same as `--pp-opt-4bit`.
+
+DGX Spark, prefill t/s at 2k / 20k prompt tokens (`-ngl 999 -fa on -c 24576 -np 1`, first prompt excluded), and quality against the default path (KL divergence and perplexity change over 6 x 2048 tokens of documentation and source text; `--pp-opt-4bit` alone, which only changes the KV cache, is shown for reference):
+
+| Model | `--pp-opt-4bit` | `--pp-opt-4bit-ex` | KLD `--pp-opt-4bit` | KLD `--pp-opt-4bit-ex` | PPL `--pp-opt-4bit-ex` |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.5-9B Q4_K_M | 3,081 / 3,101 | 3,661 / 3,738 | 0.011 | 0.067 | +3.1% |
+| Qwen3.8-27B Q4_K_M-0o-max | 1,082 / 1,077 | 1,437 / 1,398 | 0.005 | 0.070 | +2.6% |
+| Qwen3.8-27B UD-Q4_K_M | 1,007 / 1,007 | 1,251 / 1,231 | - | - | - |
+| Ternary Bonsai 2.5 27B PTQ1_0 | 1,018 / 972 | 1,335 / 1,281 | 0.004 | 0.022 | +0.5% |
+| Qwen4-35B-A3B UD-Q4_K_M | unchanged | unchanged | 0.048 | 0.048 | - |
+
+Qwen4 is unchanged because its dense matrices are stored as Q8_0 and its experts are MoE matrices. Greedy answers to short questions were the same in every test, but longer outputs can differ; measure quality on your own workload before using it.
 
 ## Custom 4-bit decode kernels
 

@@ -30,6 +30,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/fp4-prefill.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -1553,6 +1554,41 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ne0));
     } else if (ne12 == 1 && ne13 == 1) {
+        // 0o: GP100 FP16 GEMM. cuBLAS' default kernel choice on sm_60 swings between ~5 and ~17 TF/s with the
+        // shape (Bonsai FFN 17408x5120 / 5120x17408 at 4096 tokens: 11.8 / 10.6 TF/s; 5120x17408 at 1000 tokens:
+        // 5.1). Measured on a P100 over the Qwen3.5-4B/9B and Bonsai 2.5 shapes: ALGO3 gives 15.5-17 TF/s from
+        // 2048 columns, ALGO6 14-15.5 below that, and matrices over 12288 rows lose 25-30% unless split into
+        // equal row blocks (row blocks are bit-exact; ALGO3 and ALGO6 sum in different orders, as the default
+        // already does across shapes). Matrices of <= 1024 rows keep the default. OO_GP100_HGEMM=0 disables.
+        static const bool gp100_hgemm = [] {
+            const char * e = getenv("OO_GP100_HGEMM");
+            return !(e && e[0] == '0');
+        }();
+        if (gp100_hgemm && cc == GGML_CUDA_CC_PASCAL && cu_compute_type == CUBLAS_COMPUTE_16F && ne01 > 1024) {
+            const cublasGemmAlgo_t algo = ne11 >= 2048 ? CUBLAS_GEMM_ALGO3 : CUBLAS_GEMM_ALGO6;
+            const int64_t nblk = (ne01 + 12287) / 12288;
+            const int64_t blk  = ((ne01 + nblk - 1)/nblk + 255) / 256 * 256;
+            const size_t  dts  = sizeof(cuda_t);
+            for (int64_t m0 = 0; m0 < ne01; m0 += blk) {
+                const int64_t mb = std::min(blk, ne01 - m0);
+                cublasStatus_t st =
+                    cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                            mb, ne11, ne10,
+                            alpha, src0_ptr + m0*s01, cu_data_type_a, s01,
+                                   src1_ptr,          cu_data_type_b, s11,
+                            beta,  dst_ptr + m0*dts,  cu_data_type,   ne0,
+                            cu_compute_type, algo);
+                if (st == CUBLAS_STATUS_NOT_SUPPORTED) { // shape the explicit algorithm cannot run
+                    st = cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                            mb, ne11, ne10,
+                            alpha, src0_ptr + m0*s01, cu_data_type_a, s01,
+                                   src1_ptr,          cu_data_type_b, s11,
+                            beta,  dst_ptr + m0*dts,  cu_data_type,   ne0,
+                            cu_compute_type, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                CUBLAS_CHECK(st);
+            }
+        } else {
         CUBLAS_CHECK(
             cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
@@ -1561,6 +1597,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr, cu_data_type,   ne0,
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -1861,6 +1898,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // 0o: --pp-opt-4bit-ex (lossy): prefill matmuls on Blackwell FP4 tensor cores
+    if (ggml_cuda_mul_mat_fp4_prefill(ctx, src0, src1, dst)) {
+        return;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
@@ -3210,6 +3252,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 // ggml_can_fuse also requires equal shapes, which a matmul never has: check the rest directly
                 (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                 ggml_node_has_n_uses(cgraph, i, 1) &&
+                !ggml_cuda_fp4_prefill_applies(*cuda_ctx, mm->src[0], node, mm) &&
                 ggml_cuda_mul_mat_uses_mmq(*cuda_ctx, mm->src[0], node, mm)) {
             cuda_ctx->mmq_glu_src1 = node;
             ggml_cuda_mul_mat_q(*cuda_ctx, mm->src[0], node, nullptr, mm);

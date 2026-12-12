@@ -2795,6 +2795,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PP_OPT_4BIT"));
     add_opt(common_arg(
+        {"--pp-opt-4bit-ex"},
+        "0o: --pp-opt-4bit, plus faster prefill on Blackwell GPUs (DGX Spark)\n"
+        "through the FP4 tensor cores: prompt matmuls of ~4-bit weights\n"
+        "(Q4_K, IQ4_XS, Q4_0, PTQ1_0, ...) round the activations to 4 bits\n"
+        "(NVFP4) and use an NVFP4 copy of those weights, made on first use\n"
+        "(about as much memory again). 5-8 bit tensors, MoE experts and\n"
+        "decode keep the normal kernels. LOSSY: prompt processing loses\n"
+        "precision - measure quality on your workload.\n"
+        "other GPUs: same as --pp-opt-4bit",
+        [](common_params & params) {
+            params.pp_opt_4bit_ex = true;
+        }
+    ).set_env("LLAMA_ARG_PP_OPT_4BIT_EX"));
+    add_opt(common_arg(
         {"--memory-saver-4bit"},
         "0o: use less memory without slowing decode. q4_0 V cache with the\n"
         "q8_0 K cache kept (a 4-bit K cache breaks models with large key\n"

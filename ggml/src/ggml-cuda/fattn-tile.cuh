@@ -2,6 +2,18 @@
 #include "fattn-common.cuh"
 #include "fattn-wmma-f16.cuh"
 
+// 0o: on GP100 the KQ dot products use half2 FMA partial sums, converted to FP32 every OO_FA_TILE_H2_ACC chunks of
+// 8 values (see flash_attn_tile_iter_KQ). 8 chunks: head size 256 prefill 11.5 vs 5.5 TF/s; KLD vs the per-product
+// path below the -ub noise floor on Qwen3.5-4B and Bonsai. Other tile shapes for GP100 measured slower (128x4,
+// 256x1 with 128 KQ rows, 256x2 with nbatch_K 128, 512x1). Build with -DOO_FA_TILE_H2_ACC_N=0 for the generic path.
+#ifndef OO_FA_TILE_H2_ACC_N
+#define OO_FA_TILE_H2_ACC_N 8
+#endif
+#if OO_FA_TILE_H2_ACC_N > 0 && defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE) && \
+    !defined(GGML_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+#define OO_FA_TILE_H2_ACC OO_FA_TILE_H2_ACC_N
+#endif
+
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
 
@@ -505,6 +517,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
+#if defined(OO_FA_TILE_H2_ACC)
+    half2 KQ_acc_h2[nbatch_fa/(np*warp_size) * cpw];
+#endif // defined(OO_FA_TILE_H2_ACC)
 #pragma unroll
     for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
         __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
@@ -538,6 +553,34 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 #endif // FAST_FP16_AVAILABLE
         }
 
+#if defined(OO_FA_TILE_H2_ACC)
+        // 0o (GP100): half2 FMA partial sums, converted to FP32 every OO_FA_TILE_H2_ACC chunks. The generic path
+        // converts every product (2 F2F per 2 products; sm_60 converts at 1/8 of the HFMA2 rate).
+        if ((k_KQ_1/cpy_ne) % OO_FA_TILE_H2_ACC == 0) {
+#pragma unroll
+            for (int l = 0; l < nbatch_fa/(np*warp_size)*cpw; ++l) {
+                KQ_acc_h2[l] = make_half2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+#pragma unroll
+                for (int k = 0; k < cpy_ne; ++k) {
+                    KQ_acc_h2[i_KQ_0/(np*warp_size)*cpw + jc0] =
+                        __hfma2(K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k], KQ_acc_h2[i_KQ_0/(np*warp_size)*cpw + jc0]);
+                }
+            }
+        }
+        if ((k_KQ_1/cpy_ne) % OO_FA_TILE_H2_ACC == OO_FA_TILE_H2_ACC - 1 || k_KQ_1 + cpy_ne >= nbatch_K/2) {
+#pragma unroll
+            for (int l = 0; l < nbatch_fa/(np*warp_size)*cpw; ++l) {
+                const float2 tmp = __half22float2(KQ_acc_h2[l]);
+                KQ_acc[l] += tmp.x + tmp.y;
+            }
+        }
+#else
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 #pragma unroll
@@ -548,6 +591,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
                 }
             }
         }
+#endif // defined(OO_FA_TILE_H2_ACC)
     }
 
     if (k_KQ_0 + nbatch_K < DKQ) {

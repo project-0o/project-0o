@@ -391,7 +391,6 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
 
     // a graph uses only some of these inputs (unused ones have no buffer): fill host copies, then set the used ones
     std::vector<int32_t> h_blk_cells (ggml_nelements(blk_cells));
-    std::vector<ggml_fp16_t> h_blk_mask(ggml_nelements(blk_mask));
     std::vector<int32_t> h_tail_cells(ggml_nelements(tail_cells));
     std::vector<float>   h_tail_mask (ggml_nelements(tail_mask));
     std::vector<int32_t> h_blk_rep   (ggml_nelements(blk_rep));
@@ -407,7 +406,15 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
     std::vector<int64_t> pad_rows;
 
     int32_t * dst_blk_cells  = h_blk_cells.data();
-    ggml_fp16_t * dst_blk_mask = h_blk_mask.data();
+    // 0o: the block mask ([n_blocks, n_tokens] F16, ~82 MB for a 4096-token ubatch at 40k context) is written straight
+    // into its host input buffer, row by row from one per-stream row of the visible blocks (it was built in a temporary
+    // vector with a per-entry loop and then copied: 6.7 -> 55 ms per 4096-token ubatch from 0 to 40k tokens of
+    // context on the Spark, the GPU idle meanwhile). Unused (no buffer): not built.
+    if (blk_mask->buffer != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(blk_mask->buffer));
+    }
+    ggml_fp16_t * dst_blk_mask = blk_mask->buffer != nullptr ? (ggml_fp16_t *) blk_mask->data : nullptr;
+    std::vector<ggml_fp16_t> blk_row(n_blocks);
     int32_t * dst_tail_cells = h_tail_cells.data();
     float   * dst_tail_mask  = h_tail_mask.data();
 
@@ -495,6 +502,14 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
             }
         }
 
+        static const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
+        static const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-INFINITY);
+
+        // visible blocks for the stream's sequence; a token sees the prefix of this row below its own block
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            blk_row[b] = filled[b] == r && blk_seq[b] == seq_of_stream ? f16_zero : f16_ninf;
+        }
+
         for (int64_t ii = 0; ii < n_tps; ++ii) {
             const int64_t      i      = s*n_tps + ii;
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -503,13 +518,18 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
             // complete blocks that end at or before the token, then the token's incomplete block
             const int64_t n_vis = (q + 1)/r;
 
-            static const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
-            static const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-INFINITY);
-
-            ggml_fp16_t * cur_mask = dst_blk_mask + i*n_blocks;
-            for (int64_t b = 0; b < n_blocks; ++b) {
-                const bool vis = b < n_vis && filled[b] == r && blk_seq[b] == seq_id;
-                cur_mask[b] = vis ? f16_zero : f16_ninf;
+            if (dst_blk_mask != nullptr) {
+                ggml_fp16_t * cur_mask = dst_blk_mask + i*n_blocks;
+                if (seq_id == seq_of_stream) {
+                    const int64_t n_pre = std::min<int64_t>(std::max<int64_t>(n_vis, 0), n_blocks);
+                    memcpy(cur_mask, blk_row.data(), n_pre*sizeof(ggml_fp16_t));
+                    std::fill(cur_mask + n_pre, cur_mask + n_blocks, f16_ninf);
+                } else {
+                    for (int64_t b = 0; b < n_blocks; ++b) {
+                        const bool vis = b < n_vis && filled[b] == r && blk_seq[b] == seq_id;
+                        cur_mask[b] = vis ? f16_zero : f16_ninf;
+                    }
+                }
             }
 
             int32_t * cur_tail      = dst_tail_cells + i*n_tail;
@@ -542,7 +562,6 @@ void llama_memory_hybrid_idx_context::set_input_qsa_sel(
         }
     };
     put(blk_cells,  h_blk_cells.data());
-    put(blk_mask,   h_blk_mask.data());
     put(tail_cells, h_tail_cells.data());
     put(tail_mask,  h_tail_mask.data());
     put(blk_rep,    h_blk_rep.data());

@@ -228,6 +228,17 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // 0o: buffers of erased context checkpoints, reused by the next ones. A new checkpoint used to allocate and
+    // zero-fill its state buffer (Qwen4: 63 MiB, 12-18 ms on the Spark vs 1.5 ms for the copy itself), and every
+    // turn erases one or two.
+    std::vector<std::vector<uint8_t>> ckpt_pool;
+
+    void ckpt_recycle(common_prompt_checkpoint & ckpt) {
+        if (ckpt_pool.size() < 2 && ckpt.data_tgt.capacity() > 0) {
+            ckpt_pool.push_back(std::move(ckpt.data_tgt));
+        }
+    }
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -2539,6 +2550,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
+                slot.ckpt_recycle(*it);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -2554,10 +2566,15 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            slot.ckpt_recycle(slot.prompt.checkpoints.front());
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
         auto & cur = slot.prompt.checkpoints.emplace_back();
+        if (!slot.ckpt_pool.empty()) {
+            cur.data_tgt = std::move(slot.ckpt_pool.back());
+            slot.ckpt_pool.pop_back();
+        }
 
         cur.id_task = id_task;
 
@@ -3736,6 +3753,7 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        slot.ckpt_recycle(*it);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;

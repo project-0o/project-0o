@@ -1845,6 +1845,20 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         LOG_INF("custom-Q4-kernels: %s\n", params.custom_q4_kernels ? "used for every 4-bit type" : "disabled");
     }
 
+    // 0o: --pp-opt-4bit-ex: --pp-opt-4bit, and prefill matmuls on Blackwell GPUs round activations (and a cached copy
+    // of the weights) to NVFP4 for the FP4 tensor cores. must be set before the ggml backend inits
+    if (params.pp_opt_4bit_ex) {
+        params.pp_opt_4bit = true;
+#ifdef _WIN32
+        _putenv((char *) "OO_CUDA_FP4_PREFILL=1");
+#else
+        setenv("OO_CUDA_FP4_PREFILL", "1", 0);
+#endif
+        LOG_INF("pp-opt-4bit-ex: prefill matmuls on Blackwell GPUs use 4-bit (NVFP4) activations and weights (lossy; "
+                "NVFP4 weight copies are made on first use, about as much memory again as 4-bit weights); "
+                "elsewhere same as --pp-opt-4bit\n");
+    }
+
     // 0o: --pp-opt-4bit: pp-opt plus a 4-bit KV cache. the 0o default is
     // q8_0 for both sides; an explicit -ctk/-ctv to anything OTHER than the
     // default wins, otherwise both sides go q4_0.
