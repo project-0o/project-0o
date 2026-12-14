@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <string>
 
 //
@@ -157,6 +158,9 @@ llama_context::llama_context(
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
+        }
+        if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && cparams.ctx_other != nullptr) {
+            dflash_head_copy();
         }
     }
 
@@ -476,6 +480,8 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    graph_cache_reset();
+
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -594,6 +600,20 @@ void llama_context::sched_reserve() {
 
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+
+    // 0o: keep the graphs of a few other small batch shapes, each with its own scheduler. A speculative decoder
+    // alternates between shapes (a DFlash draft context injects 1-3 rows, then drafts a block; the target
+    // verifies 1-8 tokens as the draft length changes from step to step): with one graph, every change rebuilt it,
+    // and with one scheduler every graph had to be planned and allocated again, which also gave it new addresses
+    // and made the CUDA backend capture it again. A graph and its scheduler are now kept together and a cache hit
+    // costs what reusing the previous graph costs. OO_GRAPH_CACHE=N sets the number of extra graphs (0: off)
+    gf_res_max_nodes = max_nodes;
+    gf_res_cache.clear();
+    sched_main_parked.reset();
+    {
+        const char * env = getenv("OO_GRAPH_CACHE");
+        gf_res_cache_max = env ? (size_t) std::max(0, atoi(env)) : 8;
+    }
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
 
@@ -798,6 +818,9 @@ bool llama_context::memory_update(bool optimize) {
                     return false;
                 }
         }
+
+        // 0o: the update computes with the full-size scheduler
+        graph_cache_reset();
 
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
@@ -1320,6 +1343,93 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::graph_cache_small(uint32_t n_tokens) const {
+    // full prompt batches keep the full-size scheduler and are not cached
+    return gf_res_cache_max > 0 && n_tokens <= 16;
+}
+
+void llama_context::graph_cache_reset() {
+    if (sched_main_parked) {
+        // the current graph was built with a cached graph's scheduler
+        gf_res_prev->reset();
+        sched = std::move(sched_main_parked);
+    }
+    gf_res_cache.clear();
+}
+
+bool llama_context::graph_cache_lookup(const llm_graph_params & gparams) {
+    for (size_t i = 0; i < gf_res_cache.size(); ++i) {
+        llm_graph_result * cand = gf_res_cache[i].res.get();
+        if (cand->get_gf() == nullptr || ggml_graph_n_nodes(cand->get_gf()) == 0 || !cand->can_reuse(gparams)) {
+            continue;
+        }
+
+        gf_cache_entry hit = std::move(gf_res_cache[i]);
+        gf_res_cache.erase(gf_res_cache.begin() + i);
+
+        if (sched_main_parked) {
+            // the current graph is a small one: it goes to the front of the cache
+            if (gf_res_prev->get_gf() != nullptr && ggml_graph_n_nodes(gf_res_prev->get_gf()) > 0) {
+                gf_res_cache.insert(gf_res_cache.begin(), gf_cache_entry{ std::move(gf_res_prev), std::move(sched) });
+                if (gf_res_cache.size() > gf_res_cache_max) {
+                    gf_res_cache.pop_back();
+                }
+            }
+        } else {
+            // the full-size scheduler waits; its graph (a prompt batch) is not kept
+            gf_res_prev->reset();
+            sched_main_parked = std::move(sched);
+        }
+
+        gf_res_prev = std::move(hit.res);
+        sched       = std::move(hit.sched);
+        return true;
+    }
+    return false;
+}
+
+void llama_context::graph_cache_prepare(uint32_t n_tokens) {
+    const bool small = graph_cache_small(n_tokens);
+
+    ggml_backend_sched_ptr recycled;
+    if (sched_main_parked) {
+        // the current graph is a small one with its own scheduler: keep both
+        if (gf_res_prev->get_gf() != nullptr && ggml_graph_n_nodes(gf_res_prev->get_gf()) > 0) {
+            gf_res_cache.insert(gf_res_cache.begin(), gf_cache_entry{ std::move(gf_res_prev), std::move(sched) });
+        } else {
+            recycled = std::move(sched);
+        }
+        if (gf_res_cache.size() > gf_res_cache_max || (small && gf_res_cache.size() == gf_res_cache_max && !recycled)) {
+            // the least recently used graph goes, its scheduler is reused
+            if (!recycled) {
+                recycled = std::move(gf_res_cache.back().sched);
+            }
+            gf_res_cache.pop_back();
+        }
+        if (!small) {
+            sched = std::move(sched_main_parked);
+        }
+    } else if (small) {
+        // the full-size scheduler waits; its graph (a prompt batch) is not kept
+        sched_main_parked = std::move(sched);
+    }
+
+    if (small) {
+        if (recycled) {
+            sched = std::move(recycled);
+        } else {
+            sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                        std::min<size_t>(gf_res_max_nodes, graph_max_nodes(n_tokens)), false, cparams.op_offload));
+        }
+    }
+
+    // a slot sized for this batch: the node budget of a full prompt batch is ~70 MB of metadata for Qwen4
+    const size_t n_nodes_need = small ? std::min<size_t>(gf_res_max_nodes, graph_max_nodes(n_tokens)) : gf_res_max_nodes;
+    if (!gf_res_prev || (size_t) gf_res_prev->get_max_nodes() < n_nodes_need) {
+        gf_res_prev.reset(new llm_graph_result(n_nodes_need));
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1348,7 +1458,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
+    } else if (!graph_rebuild && !graph_reuse_disable && graph_cache_small(ubatch.n_tokens) && graph_cache_lookup(gparams)) {
+        // 0o: a graph of this shape is cached with its scheduler, as allocated and captured
+        res = gf_res_prev.get();
+        gf  = res->get_gf();
+
+        n_reused++;
     } else {
+        // 0o: keep the previous graph with its scheduler for when its shape comes back
+        if (gf_res_cache_max > 0) {
+            graph_cache_prepare(ubatch.n_tokens);
+            res = gf_res_prev.get();
+        }
+
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -1356,7 +1478,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2289,6 +2411,88 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     }
 }
 
+// 0o: the DFlash2 draft reads the target's lm_head every step only to pick its top-k candidates (Qwen4: 540 MB
+// Q8_0, 2 x 2.4 ms per speculative step with the verify pass). Drafting with a Q4_0 copy halves that read; the
+// target still verifies with its own head, so the output is unchanged (lossless). Spark, Qwen4 + DFlash2 Q8_0:
+// prose 60.4 -> 62.2, code 125.9 -> 134.8 t/s at equal acceptance. Only for a head wider than ~5 bits in a
+// device buffer; OO_DFLASH_HEAD_Q4=0 disables it.
+void llama_context::dflash_head_copy() {
+    const char * env = getenv("OO_DFLASH_HEAD_Q4");
+    if (env != nullptr && atoi(env) == 0) {
+        return;
+    }
+
+    const llama_model * tgt = llama_get_model(cparams.ctx_other);
+    ggml_tensor * src = tgt ? tgt->output : nullptr;
+    if (src == nullptr || src->buffer == nullptr || ggml_backend_buffer_is_host(src->buffer) ||
+        ggml_n_dims(src) != 2 || src->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) != 0) {
+        return;
+    }
+    const double bpw = 8.0 * (double) ggml_type_size(src->type) / (double) ggml_blck_size(src->type);
+    const auto * traits = ggml_get_type_traits(src->type);
+    if (bpw <= 5.0 || traits->to_float == nullptr) {
+        return;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_head(ggml_init(ip));
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx_head.get(), GGML_TYPE_Q4_0, src->ne[0], src->ne[1]);
+    ggml_set_name(dst, "dflash_output_q4_0");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_head.get(), ggml_backend_buffer_get_type(src->buffer)));
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: could not allocate the 4-bit draft head, using the target's\n", __func__);
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const int64_t ne0      = src->ne[0];
+    const int64_t nrows    = src->ne[1];
+    const size_t  src_row  = ggml_row_size(src->type,      ne0);
+    const size_t  dst_row  = ggml_row_size(GGML_TYPE_Q4_0, ne0);
+    const int64_t chunk    = 8192;
+    const int     n_thread = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+
+    std::vector<uint8_t> s_buf((size_t) chunk * src_row);
+    std::vector<uint8_t> d_buf((size_t) chunk * dst_row);
+    std::vector<float>   f_buf((size_t) chunk * ne0);
+
+    for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+        const int64_t n = std::min(chunk, nrows - r0);
+        ggml_backend_tensor_get(src, s_buf.data(), (size_t) r0 * src_row, (size_t) n * src_row);
+
+        std::vector<std::thread> workers;
+        const int64_t per = (n + n_thread - 1) / n_thread;
+        for (int t = 0; t < n_thread; ++t) {
+            const int64_t a = t * per;
+            const int64_t b = std::min(n, a + per);
+            if (a >= b) {
+                break;
+            }
+            workers.emplace_back([&, a, b]() {
+                for (int64_t r = a; r < b; ++r) {
+                    traits->to_float(s_buf.data() + (size_t) r * src_row, f_buf.data() + (size_t) r * ne0, ne0);
+                }
+                ggml_quantize_chunk(GGML_TYPE_Q4_0, f_buf.data() + (size_t) a * ne0, d_buf.data() + (size_t) a * dst_row,
+                        0, b - a, ne0, nullptr);
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+
+        ggml_backend_tensor_set(dst, d_buf.data(), (size_t) r0 * dst_row, (size_t) n * dst_row);
+    }
+
+    dflash_head_ctx = std::move(ctx_head);
+    dflash_head_buf = std::move(buf);
+    cparams.dflash_output = dst;
+
+    LLAMA_LOG_INFO("%s: DFlash drafts with a Q4_0 copy of the target's lm_head (%s, %.0f MiB, %.1f s)\n", __func__,
+            ggml_type_name(src->type), ggml_nbytes(dst) / 1024.0 / 1024.0, (ggml_time_us() - t_start_us) / 1e6);
+}
+
 void llama_context::output_reorder() {
     const uint64_t n_vocab = model.vocab.n_tokens();
     const uint64_t n_embd  = model.hparams.n_embd;
@@ -2408,6 +2612,8 @@ ggml_cgraph * llama_context::graph_reserve(
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
+
+    graph_cache_reset();
 
     ggml_backend_sched_reset(sched.get());
 
@@ -3411,6 +3617,11 @@ void llama_context::opt_epoch_iter(
             if (!mctx->apply()) {
                 LLAMA_LOG_ERROR("%s: failed to update the memory context\n", __func__);
                 break;
+            }
+
+            graph_cache_reset();
+            if ((size_t) gf_res_prev->get_max_nodes() < gf_res_max_nodes) {
+                gf_res_prev.reset(new llm_graph_result(gf_res_max_nodes));
             }
 
             auto * res = gf_res_prev.get();

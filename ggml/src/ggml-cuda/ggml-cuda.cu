@@ -4307,7 +4307,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            // 0o: while most evaluations replay a captured graph (token generation), a new or changed graph is
+            // captured right away: running it uncaptured first, as the warmup does, takes longer on the host than
+            // the capture (Qwen4, 5.5k nodes: 15-25 ms uncaptured vs ~10 ms to capture), and a speculative decoder
+            // meets a new verify graph for each draft length whenever the cache grows by a padding step.
+            // Prompt batches, which change on every evaluation, keep the warmup. GGML_CUDA_GRAPH_EAGER=0 disables
+            static const bool eager_enabled = getenv("GGML_CUDA_GRAPH_EAGER") == nullptr || atoi(getenv("GGML_CUDA_GRAPH_EAGER")) != 0;
+            const bool eager = eager_enabled && cuda_ctx->graph_replay_rate > 0.75f;
+            cuda_ctx->graph_replay_rate = 0.9f*cuda_ctx->graph_replay_rate + (properties_changed ? 0.0f : 0.1f);
+            if (properties_changed && eager) {
+                graph->warmup_complete = true;
+                use_cuda_graph = true;
+                cuda_graph_update_required = true;
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;

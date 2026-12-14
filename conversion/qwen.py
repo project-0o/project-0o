@@ -644,6 +644,25 @@ class DFlashModel(Qwen3Model):
         original_dir = self.dir_model
         original_hparams = self.hparams
         self.dir_model = self.target_model_dir
+        # Qwen4 ships a tiktoken tokenizer; the Hugging Face copy is in tokenizer-compat/
+        compat_dir = self.target_model_dir / "tokenizer-compat"
+        if not (self.target_model_dir / "tokenizer.json").is_file() and (compat_dir / "tokenizer.json").is_file():
+            self.dir_model = compat_dir
+            with open(compat_dir / "tokenizer_config.json", "r", encoding="utf-8") as f:
+                tok_config = json.load(f)
+            if tok_config.get("tokenizer_class") == "TokenizersBackend":
+                # transformers 5's generic name; older versions load the same files as Qwen2TokenizerFast
+                import os
+                import shutil
+                from pathlib import Path
+                import tempfile
+                tok_dir = Path(tempfile.mkdtemp(prefix="dflash-tok-"))
+                for name in os.listdir(compat_dir):
+                    shutil.copy(compat_dir / name, tok_dir / name)
+                tok_config["tokenizer_class"] = "Qwen2TokenizerFast"
+                with open(tok_dir / "tokenizer_config.json", "w", encoding="utf-8") as f:
+                    json.dump(tok_config, f)
+                self.dir_model = tok_dir
 
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
@@ -651,6 +670,9 @@ class DFlashModel(Qwen3Model):
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             target_hparams = json.load(f)
         target_arch = target_hparams["architectures"][0]
+        if target_arch in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"):
+            # the official Qwen4 name; its vocabulary and merges are Qwen3.5's
+            target_arch = "Qwen3_5MoeForConditionalGeneration"
         target_cls = get_model_class(target_arch)
 
         # Target-specific vocab handlers may need fields absent from the draft

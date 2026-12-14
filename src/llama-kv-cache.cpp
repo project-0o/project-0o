@@ -1262,7 +1262,15 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad_cur = std::max(n_pad, 256u);
+    // 0o: 1024 instead of 256: every step of n_kv rebuilds the graphs of all batch shapes in use (a speculative
+    // decoder verifies 1-8 tokens) and recaptures them; the extra masked cells are skipped by flash attention.
+    // OO_KV_PAD=N sets the step
+    static const uint32_t n_pad_min = []() {
+        const char * env = getenv("OO_KV_PAD");
+        const int v = env ? atoi(env) : 1024;
+        return (uint32_t) std::max(1, v);
+    }();
+    const uint32_t n_pad_cur = std::max(n_pad, n_pad_min);
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];

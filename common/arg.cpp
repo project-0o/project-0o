@@ -4176,7 +4176,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d; DFlash drafts: 7, 5 with several requests in flight)", params.speculative.draft.n_max),
+        string_format("number of tokens to draft for speculative decoding (default: %d; unset, DFlash drafts choose the length each step: up to the draft's block size minus one, at most 5 with several requests in flight)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             params.speculative.draft.n_max = value;
             params.speculative.draft.n_max_set = true;
@@ -4220,7 +4220,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        string_format("minimum speculative decoding probability (greedy); for DFlash2 drafts, drafting stops once the product of the draft's confidences falls below it (default: %.2f; DFlash2 with one request and --spec-draft-n-max unset: 0.40)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
         }

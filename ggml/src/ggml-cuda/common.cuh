@@ -1536,6 +1536,9 @@ struct ggml_backend_cuda_context {
 
     int64_t last_graph_eviction_sweep = 0;
 
+    // 0o: decayed share of graph evaluations whose captured graph could be replayed (see ggml_backend_cuda_graph_compute)
+    float graph_replay_rate = 0.0f;
+
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
         const int64_t time_now = ggml_time_us();
 

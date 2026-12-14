@@ -126,6 +126,9 @@ struct common_sampler {
     uint32_t speculative_seed;
     std::mt19937 speculative_rng;
 
+    // 0o: the chain always picks the highest logit (see common_sampler_is_greedy)
+    bool greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -188,6 +191,51 @@ std::string common_params_sampling::print() const {
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
+}
+
+// 0o: true when the sampler chain selects the highest logit whatever the logits are: temperature 0 at the end of
+// a chain whose other samplers only remove tokens below the maximum or are disabled. Sampling then reduces to an
+// argmax over the logits (~0.2 ms per token for a 248k vocabulary through the chain, ~3 per speculative step)
+static bool common_sampler_is_greedy(const common_params_sampling & params) {
+    if (params.mirostat != 0 || params.temp > 0.0f || params.dynatemp_range > 0.0f || params.has_logit_bias() || params.n_probs > 0) {
+        return false;
+    }
+    bool has_temp = false;
+    for (const auto & cnstr : params.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                has_temp = true;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                break; // keep the highest logit
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (params.typ_p < 1.0f) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+        }
+    }
+    return has_temp;
 }
 
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
@@ -436,6 +484,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         /* .speculative_rng  = */ std::mt19937(speculative_seed),
     };
 
+    result->greedy = grmr == nullptr && common_sampler_is_greedy(params);
+
     return result;
 }
 
@@ -537,6 +587,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .speculative_seed = */ gsmpl->speculative_seed,
         /* .speculative_rng  = */ gsmpl->speculative_rng,
+        /* .greedy           = */ gsmpl->greedy,
     };
 }
 
@@ -605,6 +656,42 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // 0o: greedy chain: argmax of the logits (the first of equal maxima), unless the reasoning budget forces a token
+    // or a backend sampler ran
+    if (gsmpl->greedy && (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
+            llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+            llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits) {
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            // the maximum over 8 independent lanes, then its first position
+            float m[8];
+            std::fill(m, m + 8, -INFINITY);
+            int i = 0;
+            for (; i + 8 <= n_vocab; i += 8) {
+                for (int l = 0; l < 8; ++l) {
+                    m[l] = logits[i + l] > m[l] ? logits[i + l] : m[l];
+                }
+            }
+            float best_l = m[0];
+            for (int l = 1; l < 8; ++l) {
+                best_l = m[l] > best_l ? m[l] : best_l;
+            }
+            for (; i < n_vocab; ++i) {
+                best_l = logits[i] > best_l ? logits[i] : best_l;
+            }
+            int best = 0;
+            while (best < n_vocab - 1 && !(logits[best] == best_l)) {
+                ++best;
+            }
+            auto & cur = gsmpl->cur;
+            cur.resize(1);
+            cur[0] = llama_token_data{ best, best_l, 1.0f };
+            cur_p = { cur.data(), 1, 0, true };
+            return best;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

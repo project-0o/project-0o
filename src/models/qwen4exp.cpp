@@ -407,8 +407,6 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(res_hc, "hc_init", -1);
 
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = res_hc;
-
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
@@ -421,6 +419,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
                 &inject, il);
+
+        // 0o: DFlash taps (sglang's aux hidden states): the mixed n_embd-wide attention input, after the PLE
+        res->t_layer_inp[il] = cur;
 
         ggml_build_forward_expand(gf, cur);
 
@@ -887,7 +888,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qsa_s
 }
 
 // Self-attention over the selected cells only.
-// Few tokens per stream (decode, speculative verify): gather the selected K/V rows and attend densely to them.
+// One or two tokens per stream (decode, short verification): gather the selected K/V rows and attend densely to them.
 // Otherwise: scatter the selection into a full-cache mask.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -941,7 +942,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     const size_t row_v = ggml_row_size(v->type, d*n_head_kv);
 
     // the cache rows are copied as raw 32-bit words, so the gathered K/V keep the cache type (q8_0)
-    const bool gather = cparams.flash_attn && n_tps <= 8 && v->nb[1] <= v->nb[2] &&
+    // 0o: one or two tokens per stream gather; from three on (speculative verification) the selection mask over the
+    // cache is cheaper than a gathered copy per token (Spark, Qwen4 at 10k context: 0.1-0.6 ms less per step for
+    // 3-5 tokens, 0.45 ms more for 1-2)
+    const bool gather = cparams.flash_attn && n_tps <= 2 && v->nb[1] <= v->nb[2] &&
         row_k % 4 == 0 && row_v % 4 == 0 && k->nb[1] == ggml_row_size(k->type, d) && v->nb[1] == ggml_row_size(v->type, d);
     if (gather) {
         ggml_tensor * idx = ggml_reshape_2d(ctx0, sel_cells, n_sel*n_tps, n_stream);

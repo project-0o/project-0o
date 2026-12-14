@@ -1608,8 +1608,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
+        // 0o: a per-layer token embedding table (PLE, ~11.5 GB for Qwen4) is read at random rows every step, so a
+        // mapped copy page-faults from disk once memory gets tight and the page cache is dropped (Spark, Qwen4 +
+        // DFlash2: 1.5 ms per step in the leading CPU split, 26 us from anonymous memory). The host buffer holding
+        // it is read into memory instead; OO_PLE_MMAP=1 keeps the mapping. (Locking it with mlock as well made decode
+        // slower on the Spark: 68-69 instead of 74-75 t/s, same output.)
+        static const bool ple_mmap = getenv("OO_PLE_MMAP") != nullptr && atoi(getenv("OO_PLE_MMAP")) != 0;
+        const bool holds_ple = per_layer_tok_embd != nullptr && !ple_mmap &&
+            ggml_get_tensor(ctx, ggml_get_name(per_layer_tok_embd)) == per_layer_tok_embd;
+        if (holds_ple && ml.use_mmap) {
+            LLAMA_LOG_INFO("%s: reading the %s buffer with %s (%.2f GiB) into memory instead of mapping it\n", __func__,
+                    ggml_backend_buft_name(buft), ggml_get_name(per_layer_tok_embd), ggml_nbytes(per_layer_tok_embd)/1024.0/1024.0/1024.0);
+        }
+
         std::vector<ggml_backend_buffer_ptr> bufs;
-        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft && !holds_ple) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer

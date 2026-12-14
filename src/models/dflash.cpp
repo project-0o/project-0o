@@ -84,6 +84,9 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED); // NVFP4 scale2
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
+    // 0o: optional own lm_head (e.g. a 4-bit copy of the target's): the draft reads it every step only to pick its
+    // candidates, so a smaller copy saves bandwidth; without it the target's output projection is used
+    output          = create_tensor(tn(LLM_TENSOR_OUTPUT,         "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -437,6 +440,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     // lm_head from the target model (shared via ctx_other)
     auto * output = model.output;
+    if (output == nullptr && cparams.dflash_output != nullptr) {
+        output = cparams.dflash_output;
+    }
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);

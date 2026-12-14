@@ -1192,6 +1192,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<std::vector<llama_pos>> pend_pos;   // [n_seq][n_pend]
     std::vector<llama_pos>              pend_max;   // [n_seq], restart detection
 
+    // 0o: adaptive draft length (when --spec-draft-n-max is not given). Each step's verify (and draft) pass
+    // costs about T0 * (1 + ad_cost * k) for k drafted tokens (Spark, Qwen4 + DFlash2 Q8_0: 25.5 ms + 2.6 ms per
+    // token, prose and code alike), while the expected tokens per step are sum_{i=0..k} a^i for a per-token
+    // acceptance chance a. a is estimated per sequence from decayed accept counts, and k is the length with the
+    // most tokens per unit time. k only changes for a clear gain: every new verify size rebuilds the compute
+    // graphs. Code keeps the full block (a ~0.87 -> 7), prose drops to 2-3 (a ~0.56). Lossless.
+    bool                 ad_on   = false;
+    static constexpr float ad_cost  = 0.10f;
+    static constexpr float ad_decay = 0.92f;
+    std::vector<float>   ad_s;    // [n_seq] decayed accepted draft tokens
+    std::vector<float>   ad_f;    // [n_seq] decayed rejections (a step that stopped short of its draft)
+    std::vector<int32_t> ad_k;    // [n_seq] current draft length
+    std::vector<int32_t> ad_last; // [n_seq] length drafted in the last step (0: none)
+
+    // 0o: confidence stop (DFlash2, one drafting sequence, adaptive length): the whole block is drafted and cut where
+    // the product of the selector confidences (the chance that every token so far is accepted) drops below
+    // ad_p_stop. Replayed over 5.8k prose and 2.6k code steps of fixed 7-token drafts (Qwen4 + DFlash2 Q8_0, Spark,
+    // step 24.5 ms + 2.0 ms per drafted token): prose 68.1 -> 74.2, code 142.7 -> 149.9 t/s against the
+    // per-sequence length above; 0.3-0.5 are within 1%. A per-step length needs a graph per verify size (the
+    // context's graph cache). OO_DFLASH_P_STOP=0 restores the length estimate
+    float                ad_p_stop = 0.4f;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, n_seq)
         , params(params.draft)
@@ -1279,6 +1301,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         pend_feats.resize(n_seq);
         pend_pos.resize(n_seq);
         pend_max.assign(n_seq, -1);
+        ad_on = !this->params.n_max_set;
+        if (const char * env = getenv("OO_DFLASH_P_STOP")) {
+            ad_p_stop = std::max(0.0f, (float) atof(env));
+        }
+        ad_s.assign(n_seq, 0.0f);
+        ad_f.assign(n_seq, 0.0f);
+        ad_k.assign(n_seq, this->params.n_max);
+        ad_last.assign(n_seq, 0);
 
         LOG_INF("%s: - deferred prompt injection: %s\n", __func__, defer ? "on" : "off");
     }
@@ -1299,6 +1329,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         selector_reset[seq_id] = true;
+
+        ad_s[seq_id] = ad_f[seq_id] = 0.0f;
+        ad_k[seq_id] = this->params.n_max;
+        ad_last[seq_id] = 0;
 
         // The first token is generated without speculation. The deferred prompt
         // pass runs lazily in draft(), after that token has been emitted.
@@ -1326,6 +1360,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t n_skip = 0;
         while (n_skip < (int32_t) poss.size() && poss[n_skip] <= dft_max) {
             n_skip++;
+        }
+
+        // 0o: the draft cache cannot continue at the first new row (a reused prompt prefix that the draft's sliding
+        // window no longer covers, e.g. the same prompt again after a long answer): the cache needs consecutive
+        // positions, so every injection would fail and drafting would stop for the rest of the request. Start the
+        // draft's copy of the sequence over at the new row; it refills its window from here.
+        if (mem_dft && dft_max >= 0 && n_skip < (int32_t) poss.size() && poss[n_skip] > dft_max + 1) {
+            LOG_DBG("%s: seq %d: draft cache ends at %d, next row is %d - restarting the draft sequence\n",
+                    __func__, seq_id, dft_max, poss[n_skip]);
+            llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
         }
 
         // pending positions are ascending per sequence
@@ -1529,6 +1573,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (n_drafting > 1 && !params.n_max_set) {
             n_draft = std::min(n_draft, 5);
         }
+        // 0o: adaptive length: every block in the batch has the same size (the DFlash2 selector lattice splits
+        // the batch into equal blocks), the longest any drafting sequence wants. A single sequence's draft is cut
+        // to its own length; with several, all keep the common length so the verify batch keeps one size and
+        // its graph is reused (cutting each: 4 requests 123-130 t/s; common length 5: ~190)
+        // 0o: the confidence stop drafts the whole block and cuts it below (DFlash2 with one drafting sequence)
+        const bool conf_stop = ad_on && is_dflash2 && n_drafting == 1 && ad_p_stop > 0.0f && params.p_min <= 0.0f;
+        const float p_stop   = conf_stop ? ad_p_stop : params.p_min;
+        if (ad_on && !conf_stop) {
+            int32_t k_max = 1;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    k_max = std::max(k_max, ad_k[seq_id]);
+                }
+            }
+            n_draft = std::min(n_draft, k_max);
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1599,6 +1659,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
 
                 int32_t predecessor = 0;
+                // 0o: --spec-draft-p-min for DFlash2: stop drafting once the product of the selector confidences
+                // (the estimated chance that the whole draft so far is accepted) drops below it. Lossless: the
+                // target verifies every drafted token; low-confidence text (prose) just verifies fewer tokens
+                float p_cum = 1.0f;
                 // 0o debug: OO_DFLASH_DEBUG=1 logs the first blocks' lattice rows
                 static const bool dbg = getenv("OO_DFLASH_DEBUG") != nullptr;
                 static int dbg_blocks = 0;
@@ -1630,12 +1694,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 std::max_element(scores, scores + selector_top_k));
                         result.push_back((llama_token) row[predecessor]);
                     }
-                    if (dp.confs) {
+                    if (dp.confs || p_stop > 0.0f) {
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
-                        dp.confs->push_back(1.0f / sum);
+                        const float conf = 1.0f / sum;
+                        p_cum *= conf;
+                        if (p_stop > 0.0f && p_cum < p_stop) {
+                            result.pop_back();
+                            if (dp.temperature > 0.0f) {
+                                dp.dists->pop_back(); // pushed with the token above
+                            }
+                            break;
+                        }
+                        if (dp.confs) {
+                            dp.confs->push_back(conf);
+                        }
                     }
                     if (dbg_this) {
                         std::string cand;
@@ -1662,6 +1737,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         dp.confs->clear();
                     }
                 }
+                if (ad_on && !conf_stop && n_drafting == 1 && (int32_t) result.size() > ad_k[seq_id]) {
+                    result.resize(ad_k[seq_id]);
+                    if (dp.dists && dp.dists->size() > result.size()) {
+                        dp.dists->resize(result.size());
+                    }
+                    if (dp.confs && dp.confs->size() > result.size()) {
+                        dp.confs->resize(result.size());
+                    }
+                }
+                ad_last[seq_id] = (int32_t) result.size();
                 continue;
             }
 
@@ -1694,11 +1779,53 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            if (ad_on && n_drafting == 1 && (int32_t) result.size() > ad_k[seq_id]) {
+                result.resize(ad_k[seq_id]);
+                if (dp.confs && dp.confs->size() > result.size()) {
+                    dp.confs->resize(result.size());
+                }
+            }
+            ad_last[seq_id] = (int32_t) result.size();
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    // 0o: expected tokens per unit of step time for a draft of k tokens at per-token acceptance a
+    static float ad_rate(float a, int32_t k) {
+        float e = 1.0f;
+        float p = 1.0f;
+        for (int32_t i = 0; i < k; ++i) {
+            p *= a;
+            e += p;
+        }
+        return e / (1.0f + ad_cost * (float) k);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!ad_on || is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const int32_t k = ad_last[seq_id];
+        ad_last[seq_id] = 0;
+        if (k <= 0) {
+            return;
+        }
+        ad_s[seq_id] = ad_decay * ad_s[seq_id] + (float) std::min<int32_t>(n_accepted, k);
+        ad_f[seq_id] = ad_decay * ad_f[seq_id] + (n_accepted < k ? 1.0f : 0.0f);
+        const float a = (ad_s[seq_id] + 1.0f) / (ad_s[seq_id] + ad_f[seq_id] + 2.0f);
+
+        int32_t best = ad_k[seq_id];
+        float   r_best = ad_rate(a, best);
+        const float r_cur = r_best;
+        for (int32_t j = 1; j <= params.n_max; ++j) {
+            const float r = ad_rate(a, j);
+            if (r > r_best) {
+                r_best = r;
+                best   = j;
+            }
+        }
+        if (best != ad_k[seq_id] && r_best > 1.03f * r_cur) {
+            ad_k[seq_id] = best;
+        }
     }
 
     bool need_embd() const override {

@@ -62,4 +62,7 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    // 0o: DFlash drafts: a 4-bit copy of the target's lm_head (owned by the draft context), used instead of it
+    struct ggml_tensor * dflash_output = nullptr;
 };

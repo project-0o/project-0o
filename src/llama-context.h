@@ -248,6 +248,13 @@ public:
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
+    // 0o: the graph cache (see gf_res_cache): make a cached graph and its scheduler current, prepare a scheduler
+    // and an empty result for a new graph, or drop the cache and make the full-size scheduler current again
+    bool graph_cache_lookup(const llm_graph_params & gparams);
+    void graph_cache_prepare(uint32_t n_tokens);
+    void graph_cache_reset();
+    bool graph_cache_small(uint32_t n_tokens) const;
+
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
@@ -371,8 +378,24 @@ private:
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    // 0o: graphs of other recent small batch shapes, each with its own scheduler, most recent first (see
+    // process_ubatch). While a small graph's scheduler is current, the full-size one waits in sched_main_parked
+    struct gf_cache_entry {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+    };
+    std::vector<gf_cache_entry> gf_res_cache;
+    size_t                      gf_res_cache_max = 0;
+    size_t                      gf_res_max_nodes = 0;
+    ggml_backend_sched_ptr      sched_main_parked;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // 0o: DFlash: the 4-bit copy of the target's lm_head (cparams.dflash_output)
+    ggml_context_ptr        dflash_head_ctx;
+    ggml_backend_buffer_ptr dflash_head_buf;
+    void dflash_head_copy();
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

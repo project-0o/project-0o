@@ -297,15 +297,38 @@ llama-quantize --allow-requantize --tensor-type ffn_down_exps=iq4_nl \
 
 The expert down projections (1152 wide) cannot use Q4_K, so plain Q4_K_M stores them as Q8_0; IQ4_NL makes the file 15% smaller and decode about 7% faster. Chat output uses Inkling's own parser: reasoning goes to `reasoning_content`, and tool calls are supported.
 
-Qwen4-35B-A3B GGUFs (`qwen4exp`) from the current llama.cpp converter, for example `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`, load directly; split files load from their first part. The model's sparse attention runs as in the reference: each token attends to the 512 highest-scoring blocks of 4 earlier tokens plus its own unfinished block. On CUDA the selected cells are read straight from the `q8_0` cache, block keys are pooled once and kept in the cache, and the hyper-connection mixing runs as fused kernels, so decoding stays fast at long context. The multi-token-prediction block is supported on CUDA with `--spec-type draft-mtp --spec-draft-n-max 2`; use it when it is faster for your workload. DGX Spark, UD-Q4_K_M, one request: about 55 t/s decode on a short prompt, 51 t/s at 23k tokens of context and 49 t/s at 68k; prefill about 2,200 t/s at 23k. Recommended setup, four requests with 163k context each (`xhigh` is the strongest reasoning level):
+Qwen4-35B-A3B GGUFs (`qwen4exp`) from the current llama.cpp converter, for example `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`, load directly; split files load from their first part. The model's sparse attention runs as in the reference: each token attends to the 512 highest-scoring blocks of 4 earlier tokens plus its own unfinished block. On CUDA the selected cells are read straight from the `q8_0` cache, block keys are pooled once and kept in the cache, and the hyper-connection mixing runs as fused kernels, so decoding stays fast at long context. The multi-token-prediction block is supported on CUDA with `--spec-type draft-mtp --spec-draft-n-max 2`. DGX Spark, UD-Q4_K_M, one request: about 55 t/s decode on a short prompt, 51 t/s at 23k tokens of context and 49 t/s at 68k; prefill about 2,200 t/s at 23k. Recommended setup, four requests with 163k context each (`xhigh` is the strongest reasoning level):
 
 ```bash
 ./0o-engine-spark -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -ngl 999 -fa on -c 655360 -np 4
 ```
 
+The fastest option for Qwen4 is the DFlash2 draft `RadixArk/Qwen4-35B-A3B-Dflash2`. Convert it once (the converter reads the tokenizer from the official `Qwen/Qwen4-35B-A3B` repository), make a Q4_0 copy (the faster draft for Qwen4: it accepts as many tokens as the Q8_0 file and costs less per step) and pass it with `--specdec`:
+
+```bash
+./0o-engine-spark --hf-gguf-8bit RadixArk/Qwen4-35B-A3B-Dflash2
+# creates Qwen4-35B-A3B-Dflash2-Q8_0.gguf
+llama-quantize --allow-requantize Qwen4-35B-A3B-Dflash2-Q8_0.gguf Qwen4-35B-A3B-Dflash2-Q4_0.gguf Q4_0
+./0o-engine-spark -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --specdec Qwen4-35B-A3B-Dflash2-Q4_0.gguf -ngl 999 -fa on -c 655360 -np 4
+```
+
+DGX Spark, one request, temperature 0, thinking off, 14,000 generated tokens each:
+
+| Prompt | No draft | MTP (2 tokens) | DFlash2 Q8_0 | DFlash2 Q4_0 |
+| --- | --- | --- | --- | --- |
+| Code (a database engine with tests) | 53 t/s | 83 t/s | 142 t/s | 146 t/s |
+| Math lecture notes with proofs | - | - | - | 151 t/s |
+| History essay | - | - | 68 t/s | 71 t/s |
+| Novella | - | - | - | 66 t/s |
+
+Four requests at once (1,200 tokens each, mixed prose and code): about 200 t/s in total. The draft is less accurate on prose than on code or math, so the engine drafts fewer tokens there (see `--spec-draft-n-max` below).
+
+Qwen4's per-layer token embedding table (about 11.5 GB) stays in system memory, as token embeddings do, and is read at scattered rows on every step. The engine reads it into memory at load instead of mapping the file: a mapped table that the system drops from its file cache is read back from disk page by page while generating, which cost about 10% of decode speed on the DGX Spark. `OO_PLE_MMAP=1` maps it as before.
+
 Useful tuning:
 
-- `--spec-draft-n-max N`: maximum drafted tokens per verification step. DFlash drafts default to 7 (at most the draft's trained block size minus one) while one request is generating and 5 while several are; other draft types default to 3. Setting the flag fixes the length for every case.
+- `--spec-draft-n-max N`: maximum drafted tokens per verification step. Without the flag, DFlash drafts choose the length themselves. With one request drafting, a DFlash2 draft proposes its whole block and the engine keeps tokens while the product of the draft's confidences (its estimate that every token so far will be accepted) stays above 0.4, so each step verifies as many tokens as are likely to pass: code and math usually keep 5-7, prose 1-3. With several requests drafting, every request drafts the same length, chosen from the acceptance of the recent steps (at most 5). On Qwen4 this, with the faster engine steps, raised prose from 52-62 to 66-71 t/s and code from 130 to about 146 t/s. Other draft types default to 3. Setting the flag fixes the length for every case.
+- `--spec-draft-p-min P`: for DFlash2 drafts, the confidence below which drafting stops (0.4 by default for one request; set, it also applies with several requests).
 - `--spec-draft-n-min N`: minimum draft length.
 - `-fa on`: recommended for DFlash2 on Spark and important for hybrid models whose automatic detection can be conservative.
 - `--spec-draft-model` and `-md` remain available as the standard equivalents of `--specdec`.
@@ -314,7 +337,7 @@ The first token is generated normally; DFlash prompt injection and subsequent
 speculative steps begin afterward. This keeps startup behavior correct while
 hiding part of the draft setup cost.
 
-The draft only proposes tokens; every token is checked by the target model, so a smaller draft changes speed, not output. A Q4_0 copy of a Q8_0 DFlash2 draft is usually faster:
+The draft only proposes tokens; every token is checked by the target model, so a smaller draft changes speed, not output. DFlash2 drafts pick their candidates with the target's output layer; when that layer is stored with more than 5 bits per weight (Qwen4's is Q8_0, 540 MB), the engine makes a Q4_0 copy for the draft at startup (a few seconds, about 290 MB): about 7% faster on Qwen4 code, output unchanged. `OO_DFLASH_HEAD_Q4=0` turns it off. A Q4_0 copy of a Q8_0 DFlash2 draft is often faster too (for Qwen4 on code and prose alike):
 
 ```bash
 llama-quantize --allow-requantize Qwen3.8-27B-DFlash2-Q8_0.gguf Qwen3.8-27B-DFlash2-Q4_0.gguf Q4_0
@@ -331,7 +354,7 @@ Qwen3.8-27B (Q4_K/IQ4_XS-only file) with its DFlash2 draft on the DGX Spark, tem
 
 Three concurrent requests: 79 t/s in total with the default (7 tokens per step gave 72).
 
-Verification batches of 2-8 tokens use dedicated CUDA paths: with the default `q8_0` KV cache, Flash Attention reads the cache directly instead of converting the whole cache to f16 on every step (about 3x faster attention at 40k+ tokens of context), IQ4_XS weights have their own multi-token kernel on Blackwell, and the DFlash2 candidate selection uses a top-k kernel instead of sorting the whole vocabulary.
+Verification batches of 2-8 tokens use dedicated CUDA paths: with the default `q8_0` KV cache, Flash Attention reads the cache directly instead of converting the whole cache to f16 on every step (about 3x faster attention at 40k+ tokens of context), IQ4_XS weights have their own multi-token kernel on Blackwell, and the DFlash2 candidate selection uses a top-k kernel instead of sorting the whole vocabulary. Because the verified length changes from step to step, each context keeps the compute graphs (and their captured CUDA graphs) of its last 8 small batch shapes, so switching between lengths costs no rebuild (`OO_GRAPH_CACHE=N` sets the number, 0 turns it off); the KV view grows in steps of 1,024 cells, so long generations rebuild those graphs four times less often (`OO_KV_PAD`). With temperature 0 and no penalties, bias or grammar, sampling takes the highest logit directly instead of running the sampler chain over the whole vocabulary.
 
 ### Lossy speculative decoding: `--lossy-specdec N` and `--threshold-specdec P`
 

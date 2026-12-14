@@ -104,6 +104,7 @@ def main():
                 "*.md",
                 "*.model",
                 "*.txt",
+                "tokenizer-compat/*",
             ],
         )
         command.extend(("--target-model-dir", target_dir))
