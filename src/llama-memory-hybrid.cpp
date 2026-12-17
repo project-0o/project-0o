@@ -31,6 +31,7 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr) :
     hparams(model.hparams),
+    split_by_seq(model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE),
     mem_attn(new llama_kv_cache(
         model,
         model.hparams,
@@ -74,8 +75,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
+            if (embd_all || (split_by_seq && balloc.get_n_tokens() > 4)) {
+                // Qwen3.5: keep sequence state isolated in larger batches; mixed ubatches corrupt outputs.
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
